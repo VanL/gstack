@@ -3,7 +3,7 @@
  * B2): `plan.md` (the `## URGENT, outside this plan` block above the
  * `## Implementation plan` section; warns above 30 KB), `review-record.md`
  * (the `## Review record` section plus the run log: phases, voices, consensus
- * tables, the gate and the GUARD_NOT_INSTALLED line the validator requires),
+ * tables, the gate and the guard line the validator requires),
  * `findings.jsonl`, `tasks.jsonl`, `decisions.jsonl` (already written by the
  * gate), `timing.json`, and `run.json` with every artifact's path and hash
  * and the counts `gstack-artifact validate` checks against the files, plus
@@ -14,6 +14,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PHASES } from './autoplan-prompts';
 import type { ConsensusRecord } from './autoplan-reconcile';
+import { RULING_ORIGIN, carriedFindings } from './autoplan-confirm';
 import { decisionId } from './gate-list';
 import { readDecisions, readJournal, voiceRows, type DispatchCounts, type RunState, type Voice } from './autoplan-state';
 import type { FindingRow, TaskRow } from './headless-artifacts';
@@ -24,21 +25,23 @@ export const PLAN_WARN_BYTES = 30_000;
 export function buildTasks(state: RunState, findings: FindingRow[]): TaskRow[] {
   const tasks: TaskRow[] = [];
   const covered = new Set<string>();
+  const blockedBy = state.ceo_only ? [] : [decisionId(state.run, state.gate_rev ?? 1, 'p1')];
   let n = 0;
+  const ruled = new Set(readDecisions(state.out).filter(d => d.chosen === 'a' && d.origin?.endsWith(`|${RULING_ORIGIN}`)).flatMap(d => (d.origin!.split('|')[1] ?? '').split('+')));
   for (const f of findings as Array<FindingRow & { settled_by?: string }>) {
-    if (f.settled_by || covered.has(f.id)) continue;
+    if (f.settled_by || ruled.has(f.id) || covered.has(f.id)) continue;
     if (f.disposition === 'deferred') {
       covered.add(f.id);
       tasks.push({ schema_version: 2, run: state.run, id: `${state.run}-T${++n}`, title: `deferred from ${f.phase}: ${f.title}`, status: 'pending', depends_on: [], findings: [f.id],
-        blocked_by: [decisionId(state.run, state.gate_rev ?? 1, 'p1')], acceptance: f.resolution ? f.resolution : `the build resolves: ${f.title}`, priority: f.severity, ...(f.file ? { files: [f.file] } : {}), item: f.phase });
+        blocked_by: blockedBy, acceptance: f.resolution ? f.resolution : `the build resolves: ${f.title}`, priority: f.severity, ...(f.file ? { files: [f.file] } : {}), item: f.phase });
       continue;
     }
     if (!['Critical', 'High'].includes(f.severity) || f.disposition === 'rejected') continue;
     const twin = typeof f.native_counterpart === 'string' ? f.native_counterpart : findings.find(x => x.native_counterpart === f.id)?.id;
     const ids = twin ? [f.id, twin] : [f.id];
     ids.forEach(id => covered.add(id));
-    tasks.push({ schema_version: 2, run: state.run, id: `${state.run}-T${++n}`, title: f.title, status: 'blocked_on_decision', depends_on: [], findings: ids,
-      blocked_by: [decisionId(state.run, state.gate_rev ?? 1, 'p1')], acceptance: f.resolution ? f.resolution : `reviewer re-verifies: ${f.title}`, priority: f.severity, ...(f.file ? { files: [f.file] } : {}), item: f.phase });
+    tasks.push({ schema_version: 2, run: state.run, id: `${state.run}-T${++n}`, title: f.title, status: state.ceo_only ? 'pending' : 'blocked_on_decision', depends_on: [], findings: ids,
+      blocked_by: blockedBy, acceptance: f.resolution ? f.resolution : `reviewer re-verifies: ${f.title}`, priority: f.severity, ...(f.file ? { files: [f.file] } : {}), item: f.phase });
   }
   return tasks;
 }
@@ -60,6 +63,12 @@ export function aggregateFindings(state: RunState): FindingRow[] {
     }
     const carried = ps.deferred?.carried_file && path.join(state.out, ps.deferred.carried_file);
     if (carried && fs.existsSync(carried)) out.push(...(readJsonl(carried).rows as unknown as FindingRow[]).map(row => ({ ...row, native_counterpart: null, disposition: 'deferred' as const })));
+    // An earlier round's Critical/High item still owed (unanswered after a pre-owner revise, or carried into the build) keeps its rows, so its task survives.
+    if (ps.deferred) continue;
+    for (const g of carriedFindings(state, phase, [...voiceRows(state, phase, 'native'), ...voiceRows(state, phase, 'outside')])) {
+      const native = g.rows.find(r => r.voice === 'native');
+      out.push(...g.rows.map(row => ({ ...row, native_counterpart: row.voice === 'outside' && native ? native.id : null })));
+    }
   }
   return out;
 }
@@ -96,11 +105,11 @@ function runLog(state: RunState, findings: number, tasks: number, decisions: { t
   if (state.history.length) lines.push('');
   const budget = [
     ...state.phase_order.flatMap(p => { const d = state.phases[p]?.deferred; return d ? [`Deferred ${p} at round ${d.round} (${d.cause}, by ${d.by}): ${d.reason}; ${d.open} open finding(s) carried into tasks.jsonl; owner items: ${d.blockers.join(', ') || 'none'}`] : []; }),
-    ...(state.capped_deltas ?? []).map(d => `Plan changed after the ${d.phase} cap (revise v${d.k}, round ${d.round} of ${d.cap}): +${d.added} -${d.removed} lines unreviewed; ${d.status}`),
+    ...(state.capped_deltas ?? []).map(d => `Plan changed after the ${d.phase} cap (revise v${d.k}, round ${d.round} of ${d.cap}): +${d.added} -${d.removed} lines unreviewed; ${d.status}${d.basis ? ` without a gate (${d.basis}: ${(d.decisions ?? []).join(',')}); ${d.ruling ? `closed by ${d.ruling.by}${d.ruling.owner_ref ? ` (relayed from ${d.ruling.owner_ref})` : ''}` : 'open note until a ruling (gstack-autoplan rule)'}` : ''}`),
     ...[...(state.stops ?? []), ...(state.stop ? [state.stop] : [])].map(s => `Stopped ${s.reason} at ${s.at}: cap ${s.cap_usd ?? 'none'}, spent ${s.spent}, reserved ${s.reserved}, unknown ${s.unknown}${s === state.stop ? '' : ' (lifted)'}`),
   ];
   if (budget.length) lines.push(`Budget: max_rounds ${state.max_rounds ?? 'none'}${state.round_grants ? `, grants ${JSON.stringify(state.round_grants)}` : ''}.`, ...budget, '');
-  lines.push(`Gate: ${state.gate_rev ? `gate_rev ${state.gate_rev}, ${decisions.total} decisions (${decisions.pending} pending)${state.gate && typeof (state.gate as any).reply === 'string' ? `; answered "${(state.gate as any).reply}"${typeof (state.gate as any).answered_by === 'string' ? ` answered by ${(state.gate as any).answered_by}` : ''}` : ''}` : 'not reached'}. Findings: ${findings}. Tasks: ${tasks}.`);
+  lines.push(`Gate: ${state.ceo_only ? 'none (CEO-only run: ceo-review.md, never approved)' : state.gate_rev ? `gate_rev ${state.gate_rev}, ${decisions.total} decisions (${decisions.pending} pending)${state.gate && typeof (state.gate as any).reply === 'string' ? `; answered "${(state.gate as any).reply}"${typeof (state.gate as any).answered_by === 'string' ? ` answered by ${(state.gate as any).answered_by}` : ''}` : ''}` : 'not reached'}. Findings: ${findings}. Tasks: ${tasks}.`);
   return lines.join('\n') + '\n';
 }
 

@@ -19,6 +19,14 @@ export const PERIODIC_CI_EXCLUDE: Record<string, { reason: string; tracking: str
     reason: 'needs macOS with the Aside app open (asideAvailable()); CI runners are Linux, so every case self-skips',
     tracking: 'TODOS.md "CI-unrunnable paid evals" (re-entry: the CLI/device is available in the CI image; review by 2026-12-28)',
   },
+  'test/skill-e2e-model-panel.test.ts': {
+    reason: 'needs OPENROUTER_API_KEY, which no CI workflow carries; a preregistered research instrument run on demand, not weekly coverage',
+    tracking: 'TODOS.md "CI-unrunnable paid evals" (re-entry: OPENROUTER_API_KEY in the periodic slice env and a new preregistration; review by 2026-12-28)',
+  },
+  'test/skill-e2e-plan-eng-multi-finding-batching.test.ts': {
+    reason: 'excluded when standalone /plan-eng-review was cut (GST-1698), because /autoplan Phase 3 auto-decides findings; the standalone skill is back (GST-2726) and reaches the behavior again, so re-entry waits on the GST-1966 measurement plan rather than weekly spend',
+    tracking: 'TODOS.md "/plan-eng-review return follow-up" (re-entry: GST-1966 decides whether the weekly lane runs it again)',
+  },
   'test/skill-e2e-ios-device.test.ts': {
     reason: 'needs a physical iPhone over USB/devicectl — manual hardware, not a CI runner capability',
     tracking: 'TODOS.md "CI-unrunnable paid evals" (re-entry: the CLI/device is available in the CI image; review by 2026-12-28)',
@@ -42,7 +50,7 @@ export const CASE_CI_EXCLUDE: Record<string, { reason: string; tracking: string 
 
 /**
  * Paid-eval verdict policy, pre-registered (v1 approved 2026-09-29; v2
- * approved 2026-10-04, D1 of docs/test-audit-2026-10.md; v3 approved
+ * approved 2026-10-04, D1 of docs/archive/test-audit-2026-10.md; v3 approved
  * 2026-10-06, the judge median gate). Frozen before the
  * census: any change after seeing census results needs Garry's re-approval
  * and a fresh census, and bumps `version` (every trial record carries it as

@@ -27,6 +27,7 @@ export const WRITE_COMMANDS = new Set([
   'upload', 'dialog-accept', 'dialog-dismiss',
   'style', 'cleanup', 'prettyscreenshot',
   'download', 'scrape', 'archive',
+  'device', 'tap', 'swipe', 'pinch', 'touch',
 ]);
 
 export const META_COMMANDS = new Set([
@@ -61,7 +62,38 @@ export const PAGE_CONTENT_COMMANDS = new Set([
   // primary read path, so unwrapped snapshot output is the biggest ingress
   // for indirect prompt injection. Envelope it like every other read.
   'snapshot',
+  // Page titles, request URLs/summaries, cookies, storage values, and inspect
+  // output are attacker-controlled page metadata; wrap and filter them like
+  // other reads. Keep `tab-each` and `memory` out of this set: server.ts wraps
+  // them root-only (tab-each always, so post-fan-out filters cannot 403 after
+  // mutating subcommands; memory in text mode, so `--json` stays parseable),
+  // and keep `url`, `status`, `js`, and `eval` out because scripts and tests
+  // parse their raw stdout directly (session-tabs tests compare `url`,
+  // open-gstack-browser and pair-agent read `status`, and lib/aside-render.ts
+  // and /make-pdf parse `js` and `eval`).
+  'tabs', 'network', 'cookies', 'storage', 'inspect',
 ]);
+
+/**
+ * Whether an invocation returns untrusted third-party page content that must
+ * pass through untrusted-content markers and scoped-token content filters.
+ * Mutation subcommands of read commands (e.g. `network --clear`, `storage set`)
+ * return trusted daemon acknowledgments; running a post-execution block filter
+ * on them would return 403 after state already changed and skip audit logging.
+ */
+export function isPageContentInvocation(command: string, args: string[] = []): boolean {
+  if (!PAGE_CONTENT_COMMANDS.has(command)) return false;
+  if (command === 'network') {
+    return args[0] !== '--clear' && args[0] !== '--capture' && args[0] !== '--export';
+  }
+  if (command === 'storage') {
+    return !(args[0] === 'set' && Boolean(args[1]));
+  }
+  if (command === 'console' || command === 'dialog') {
+    return args[0] !== '--clear';
+  }
+  return true;
+}
 
 /**
  * Subset of PAGE_CONTENT_COMMANDS whose output is derived from the
@@ -135,6 +167,12 @@ export const COMMAND_DESCRIPTIONS: Record<string, { category: string; descriptio
   'useragent': { category: 'Interaction', description: 'Set user agent', usage: 'useragent <string>' },
   'dialog-accept': { category: 'Interaction', description: 'Auto-accept next alert/confirm/prompt. Optional text is sent as the prompt response', usage: 'dialog-accept [text]' },
   'dialog-dismiss': { category: 'Interaction', description: 'Auto-dismiss next dialog' },
+  // Phone emulation and touch (this tab only; gstack's own Chromium)
+  'device':  { category: 'Interaction', description: 'Emulate a phone on the current tab only: size, pixel ratio, touch support (pointer: coarse) and user agent from Playwright\'s devices table (names match case-insensitively). Other tabs stay desktop. No name prints the active profile or "none"; --list prints every name; off (or reset, auto) restores. viewport and responsive refuse while a device is active.', usage: 'device [<name> [--landscape] | off | --list]' },
+  'tap':     { category: 'Interaction', description: 'Touch and release at an element\'s center (scrolled into view) or at x y. Needs $B device first.', usage: 'tap <@ref|selector|x y> [--hold <ms>]' },
+  'swipe':   { category: 'Interaction', description: 'One-finger swipe from an element\'s center or x y; the finger moves in the given direction (default 300px over 300ms, 10 moves). Needs $B device first.', usage: 'swipe <@ref|selector|x y> <up|down|left|right> [--distance <px>] [--ms <n>]' },
+  'pinch':   { category: 'Interaction', description: 'Two-finger pinch around an element\'s center or x y: scale above 1 spreads the fingers (zoom in), below 1 brings them together. Needs $B device first.', usage: 'pinch <@ref|selector|x y> <scale>' },
+  'touch':   { category: 'Interaction', description: 'Hold, move and lift numbered fingers for multi-finger flows (hold a joystick with finger 0, tap fire with finger 1). Lifting one finger leaves the others down. No action lists held fingers; cancel releases all. Navigation and device off cancel held fingers. Needs $B device first.', usage: 'touch [down|move <finger 0-9> <x> <y> | up <finger> | cancel]' },
   // Data extraction
   'download': { category: 'Extraction', description: 'Download URL or media element to disk using browser cookies. Default path: <temp>/browse-download-<timestamp>.<ext>. --base64 returns a data:<mime>;base64,... string instead of writing, capped at 10MB. Use --navigate for URLs that trigger browser downloads (CDN redirects, Content-Disposition, anti-bot protected sites).', usage: 'download <url|@ref> [path] [--base64] [--navigate]' },
   'scrape':   { category: 'Extraction', description: 'Bulk download all media from page to --dir (default: <temp>/browse-scrape-<timestamp>). Writes files plus manifest.json with source URL, size, type, success/failure counts. --limit defaults to 50 and caps at 200.', usage: 'scrape <images|videos|media> [--selector sel] [--dir path] [--limit N]' },
@@ -231,7 +269,7 @@ export const NEW_IN_VERSION: Record<string, string> = {
  * Levenshtein distance (dynamic programming).
  * O(a.length * b.length) — fast for command name sizes (<20 chars).
  */
-function levenshtein(a: string, b: string): number {
+export function levenshtein(a: string, b: string): number {
   if (a === b) return 0;
   if (a.length === 0) return b.length;
   if (b.length === 0) return a.length;

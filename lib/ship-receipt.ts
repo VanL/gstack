@@ -1,24 +1,66 @@
 /**
  * ship-receipt — the handoff record, identifiers first (plan C5). Renders the
  * ```gstack-ship-receipt``` block from the `ship-receipt` schema in
- * lib/headless-artifacts.ts, puts it first in a PR body so truncation loses
- * prose rather than identifiers, reads it back from a PR through `gh`, and
+ * lib/headless-artifacts.ts, puts it in the PR body's Agent notes section (lib/agent-notes.ts) so
+ * the body opens with plain sentences, reads it back from a PR through `gh`, and
  * computes the P7 adoption census over merged PRs (deduplicated by run and
  * thread id against an owner-maintained thread cohort).
  */
+import { spawnSync } from './spawn-sync';
 import { ARTIFACT_SCHEMAS, checkSchema, type ShipReceipt, type ValidationError } from './headless-artifacts';
+import { agentNotesOrBody, splitAgentNotes, withAgentNotes } from './agent-notes';
 import { approvalSummary } from './approval-citations';
+import { FRAGMENT_README } from './changelog-fragments';
 import { renderIssueLines } from './issue-links';
 import { matchesAny } from './ship-policy';
+import { fingerprintAliases, INTERNAL_ID, ruledNoteText } from './ruled-notes';
+import { gateDispositionText } from './gate-dispositions';
+import { laneExceptionBodyLines } from './test-lane-exception';
+import { rerunMarker } from './run-evidence';
 import { stampFileKind, versionStampOnly } from './pregate/stamp-only';
-import { stampOnlyLine } from './restamp';
+import { stampOnlyLine, type BranchSide } from './stamp-only';
+import { outsideVoiceProblem } from './outside-voice-record';
 
 export const RECEIPT_FENCE = 'gstack-ship-receipt';
+
+/**
+ * A /ship run id as receipts store and compare it: the run dir's name (GST-1955). Runs that passed `--run` the run dir's path put
+ * `/home/<user>/.capy/work/ship-<n>` in 20 of 60 merged public receipts, so write keeps the name, and every comparison reads both
+ * sides through runId, so an older entry that holds the path still names the same run.
+ */
+export const runId = (run: string) => run.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1)!;
+export const sameRun = (a: unknown, b: unknown) => typeof a === 'string' && typeof b === 'string' && runId(a) === runId(b);
+/** A home directory at the start of a path or after a separator: `/home/<u>/`, `/Users/<u>/`, `/root/` or `C:\\Users\\`. */
+const HOME_PATH = /(?<![\w.~-])(?:\/(?:home|Users)\/[^\s/\\"']+\/|\/root\/|[A-Za-z]:[\\/]Users[\\/])/i;
+/** Replace any home-directory path in a pregate `receipt=<path>` token with its basename so public receipts never leak host paths. */
+export const sanitizePregateReceipt = (receipt: string) => receipt.replace(
+  /(^|\s)receipt=(.+?)(?=\s+(?:sha256|tree|tests|runs|profiles|heads|verified|accepted-for|stamp-only|gate_skipped)=|$)/gi,
+  (m, pre, val) => (HOME_PATH.test(val) || /^\/(?:home|Users)\//i.test(val.trim()) ? `${pre}receipt=${runId(val.trim()).replace(/\s+/g, '_')}` : m),
+);
+/**
+ * The receipt fields whose value or key holds a home path or a Capy thread or message id (INTERNAL_ID), by field path and never by
+ * value (a leaking key shows as `<key n>`). write and carry refuse a receipt that names any on a repository gh does not report private (GST-1955).
+ */
+export function publicReceiptLeaks(receipt: unknown): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, at: string): void => {
+    if (typeof v === 'string') for (const [re, what] of [[HOME_PATH, 'a home path'], [INTERNAL_ID, 'a Capy thread or message id']] as const) { if (re.test(v)) out.push(`${at} (${what})`); }
+    else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${at}[${i}]`));
+    else if (v && typeof v === 'object') Object.entries(v).forEach(([k, x], i) => {
+      const leaky = HOME_PATH.test(k) || INTERNAL_ID.test(k), seg = leaky ? `<key ${i}>` : k, here = at ? `${at}.${seg}` : seg;
+      if (leaky) out.push(`${here} (a home path or Capy id in a key)`);
+      walk(x, here);
+    });
+  };
+  walk(receipt, '');
+  return out;
+}
+
 const KEY_ORDER: Array<keyof ShipReceipt | 'docs'> = [
-  'schema_version', 'pr', 'head', 'version', 'base', 'gated_tree', 'predecessor', 'tree', 'gate_reuse', 'gate', 'ci', 'spend_usd',
+  'schema_version', 'pr', 'head', 'version', 'base', 'gated_tree', 'predecessor', 'tree', 'gate_reuse', 'gate', 'ci', 'ci_carried', 'spend_usd', 'calls',
   'session_kind', 'artifacts_consumed', 'run', 'thread', 'policy', 'queue_mode', 'preregistration', 'history',
   'head_tree', 'product_patch_id', 'gstack_version', 'review_depth', 'pregate', 'requires_remote', 'issues', 'approval', 'docs', 'review_loop',
-  'review_loop_exception', 'carry',
+  'cleared_by_trailer', 'cleared_by_review', 'ruled_notes', 'gate_dispositions', 'mechanical', 'review_targeted', 'outside_voice', 'design', 'review_exclude', 'review_exclude_fallback', 'docs_audit_read', 'carry', 'base_red', 'flaky_exception', 'no_stop',
 ];
 
 /** Keys in the fixed order so identifiers lead; undefined values are dropped. */
@@ -32,6 +74,9 @@ export function orderReceipt(input: Partial<ShipReceipt> & { docs?: unknown }): 
 export function validateReceipt(receipt: unknown): ValidationError[] {
   const errors: ValidationError[] = [];
   checkSchema(receipt, ARTIFACT_SCHEMAS['ship-receipt'], '', errors, 'ship-receipt');
+  const voice = receipt && typeof receipt === 'object' ? (receipt as Record<string, unknown>).outside_voice : undefined;
+  const problem = voice === undefined || errors.some(e => e.path.includes('outside_voice')) ? undefined : outsideVoiceProblem(voice);
+  if (problem) errors.push({ code: 'RECEIPT_INVALID', path: 'ship-receipt.outside_voice', message: problem });
   return errors;
 }
 
@@ -40,10 +85,23 @@ export function renderReceiptBlock(receipt: ShipReceipt): string {
 }
 
 const BLOCK_RE = /```gstack-ship-receipt[ \t]*\r?\n([\s\S]*?)\r?\n```/;
+/** A legacy receipt that opens the body, with the runs block right after it, as /ship posted before the Agent notes section. */
+const LEGACY_TOP_RE = /^\s*```gstack-ship-receipt[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$)(?:\s*```gstack-receipt-runs[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$))?/;
 
-/** The first receipt block in a PR body, parsed; `found: false` when absent. */
+/**
+ * Where the receipt and its runs are read: the Agent notes section when it holds a receipt, else a legacy receipt that
+ * opens the body (a section added later without one never hides it), else the section; a body without a section
+ * gives the whole body. A receipt fence quoted in the readable part never binds.
+ */
+function receiptSource(body: string): string {
+  const notes = splitAgentNotes(body).notes;
+  if (notes === null || BLOCK_RE.test(notes)) return agentNotesOrBody(body);
+  return LEGACY_TOP_RE.exec(body)?.[0] ?? notes;
+}
+
+/** The receipt block a PR body carries (receiptSource), parsed; `found: false` when absent. */
 export function extractReceipt(body: string): { found: boolean; receipt?: ShipReceipt; raw?: string; errors: ValidationError[] } {
-  const m = BLOCK_RE.exec(body);
+  const m = BLOCK_RE.exec(receiptSource(body));
   if (!m) return { found: false, errors: [] };
   try {
     const parsed = JSON.parse(m[1]!);
@@ -53,7 +111,7 @@ export function extractReceipt(body: string): { found: boolean; receipt?: ShipRe
   }
 }
 
-export type ReceiptBindingCode = 'QUEUE_RECEIPT_MISSING' | 'QUEUE_RECEIPT_STALE';
+export type ReceiptBindingCode = 'QUEUE_RECEIPT_MISSING' | 'QUEUE_RECEIPT_STALE' | 'QUEUE_RECEIPT_CONDITIONAL' | 'QUEUE_RECEIPT_BASE_MISMATCH';
 export type ReceiptBinding =
   | { ok: true; receipt: ShipReceipt; head: string; line: string }
   | { ok: false; code: ReceiptBindingCode; message: string; line: string };
@@ -66,8 +124,15 @@ export type ReceiptBinding =
  * head is the pin's stamp commit (the stamp changes only stamp files, so the
  * receipt written for the pin stays the binding one). `line` is the
  * informational `SHIP_RECEIPT:` line the READY block prints either way.
+ * A receipt with a `base_red` block (lib/base-red.ts) is conditional: its
+ * Step 5 did not pass, so it binds only for a caller that asks for it
+ * (`/ship`'s terminal line, which reports the pause) and is refused
+ * everywhere else. With `base` (the queue's base), a receipt reviewed against
+ * another branch is refused: a #3570 child retargeted before its parent
+ * landed reviewed only its own change, and the carry rewrites `base` once the
+ * parent has landed (GST-2153).
  */
-export function bindReceipt(body: string, pr: string | undefined, accepted: readonly string[]): ReceiptBinding {
+export function bindReceipt(body: string, pr: string | undefined, accepted: readonly string[], opts: { conditional?: boolean; base?: string } = {}): ReceiptBinding {
   const subject = pr === undefined ? "the receipt's" : `PR #${pr}'s`;
   const ex = extractReceipt(body);
   if (!ex.found) return { ok: false, code: 'QUEUE_RECEIPT_MISSING', message: `${subject} body carries no ship receipt`, line: 'SHIP_RECEIPT: none in the PR body' };
@@ -83,14 +148,74 @@ export function bindReceipt(body: string, pr: string | undefined, accepted: read
     return { ok: false, code: 'QUEUE_RECEIPT_STALE', message: `${subject} ship receipt is for ${oneLine(r.head.slice(0, 12))}, not the head ${want} being merged`, line };
   }
   if (pr !== undefined && r.pr !== undefined && String(r.pr) !== pr) return { ok: false, code: 'QUEUE_RECEIPT_STALE', message: `${subject} ship receipt names pr=${r.pr}, not this PR`, line };
+  const branch = (ref: string) => ref.replace(/^refs\/remotes\/[^/]+\//, '').replace(/^origin\//, '');
+  if (opts.base !== undefined && branch(r.base) !== branch(opts.base)) {
+    const [was, want] = [oneLine(r.base).slice(0, 120), branch(opts.base)];
+    return { ok: false, code: 'QUEUE_RECEIPT_BASE_MISMATCH', message: `${subject} ship receipt was reviewed against ${was}, not ${want}, so it covers only the change since ${was}; land the parent (${was}) first, merge ${want} into this branch and push, then gstack-ship-receipt carry --pr ${pr ?? '<n>'} --base ${want} moves the receipt to ${want}`, line };
+  }
+  if (recheckCarried(r)) return { ok: false, code: 'QUEUE_RECEIPT_STALE', message: `${subject} ship receipt reached ${oneLine(r.head.slice(0, 12))} through a scoped re-check (carry: ${oneLine(r.carry!.reason).slice(0, 160)}), which is advice only, so the product code it covered never got a full review; run /gstack-ship on that head for its full review (GST-2673, docs/review-policy.md#rounds-per-pull-request)`, line };
+  if (r.base_red && !opts.conditional) return { ok: false, code: 'QUEUE_RECEIPT_CONDITIONAL', message: `${subject} ship receipt is paused on a red base (${oneLine(r.base_red.cases.join(', ')).slice(0, 160)} fail at ${oneLine(r.base_red.base.slice(0, 12))}); /gstack-ship --resume rewrites it once the base passes them`, line };
   return { ok: true, receipt: r, head, line };
 }
 
-/** The block becomes the first section of the body: an existing block is replaced in place at the top, prose follows. */
-export function placeReceiptFirst(body: string, receipt: ShipReceipt): string {
-  const block = renderReceiptBlock(receipt);
-  const stripped = body.replace(BLOCK_RE, '').replace(/^\s+/, '');
-  return block + (stripped ? '\n' + stripped : '');
+/**
+ * Every /ship run's receipt (GSTA-258 L4, receipt attribution): when a write or carry replaces a different receipt, the old one's
+ * identifiers and counters move to an append-only `gstack-receipt-runs` block (one JSON line per run, oldest first, the
+ * newest RECEIPT_RUNS_KEPT kept) right after the current block, so a later replay sees each run's review loop, not only the last.
+ */
+export const RUNS_FENCE = 'gstack-receipt-runs';
+export const RECEIPT_RUNS_KEPT = 30;
+export const RUNS_RE = /```gstack-receipt-runs[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*(?:\r?\n|$)/;
+/**
+ * carry_kind (GST-2673): `recheck` when the latest carry hop was a scoped re-check (old receipts only: a re-check no longer
+ * carries), `carry` for any other hop. status: a /ship run that
+ * started and wrote no receipt yet (`started`, its counters so far) or ended on an infrastructure failure (`voided`).
+ */
+export type ReceiptRun = Pick<ShipReceipt, 'head' | 'version' | 'gstack_version' | 'run' | 'review_loop'> & { depth?: string; carried_from?: string; carry_kind?: 'carry' | 'recheck'; status?: 'started' | 'voided'; mark?: 'stop' | 'grant' | 'abandoned'; tree?: string; grant?: string; by?: string; reason?: string; at?: string };
+/** The runs block keeps the newest RECEIPT_RUNS_KEPT run entries and every stop, grant or abandoned marker (lib/pr-review-history.ts), in order. */
+export function keptRuns(runs: readonly ReceiptRun[]): ReceiptRun[] {
+  const keep = new Set(runs.filter(r => !r.mark).slice(-RECEIPT_RUNS_KEPT));
+  return runs.filter(r => r.mark || keep.has(r)).map(r => typeof r.run === 'string' && r.run !== runId(r.run) ? { ...r, run: runId(r.run) } : r);
+}
+export function receiptRuns(body: string): ReceiptRun[] {
+  const m = RUNS_RE.exec(receiptSource(body));
+  return m ? m[1]!.split('\n').flatMap(l => { try { const o = JSON.parse(l); return o && typeof o.head === 'string' ? [o as ReceiptRun] : []; } catch { return []; } }) : [];
+}
+/** Whether any hop of the receipt's carry was a scoped re-check: gstack before GST-2673 let one carry a receipt across a product change, so the code it covered never got a full review, and no later carry or land takes that receipt (GST-2706). */
+export const recheckCarried = (r: ShipReceipt): boolean => !!r.carry?.reason.split(' + ').some(hop => hop.includes('scoped re-check by '));
+export function receiptRun(r: ShipReceipt): ReceiptRun {
+  const { head, version, gstack_version, run, review_loop } = r;
+  const hop = r.carry ? r.carry.reason.split(' + ').pop()! : undefined;
+  const carry_kind = hop === undefined ? undefined : hop.includes('scoped re-check by ') ? 'recheck' : 'carry';
+  return JSON.parse(JSON.stringify({ head, version, gstack_version, run, review_loop, depth: r.review_depth?.depth, carried_from: r.carry?.from, carry_kind }));
+}
+
+/** Every receipt and runs block with the blank lines after it. */
+const STRIP_RE = /```gstack-(?:ship-receipt|receipt-runs)[ \t]*\r?\n[\s\S]*?\r?\n```[ \t]*(?:\r?\n|$)(?:[ \t]*\r?\n)*/g;
+
+/**
+ * The receipt and its runs block go at the end of the body's Agent notes section, which is created when the body has
+ * none; the section's other content stays above them. The section's old receipt and runs blocks and a legacy block
+ * that opens the body are removed, so one receipt remains; a fence quoted in the readable part stays, since it never
+ * binds. A replaced receipt joins the runs block.
+ * A legacy body (a receipt and no section, as /ship posted before the section existed) keeps its layout: the block is
+ * replaced in place at the top, because its Plan and issue lines sit in the readable part and a new section holding
+ * only the receipt would hide them from the readers that prefer the section (a carry on an open PR, GST-1825).
+ */
+export function placeReceipt(body: string, receipt: ShipReceipt): string {
+  const ex = extractReceipt(body);
+  const prior = ex.receipt;
+  const runs = receiptRuns(body).filter(r => !r.status || !!receipt.carry || receipt.run === undefined || !sameRun(r.run, receipt.run));
+  if (prior && typeof prior.head === 'string' && JSON.stringify(prior) !== JSON.stringify(receipt)) runs.push(receiptRun(prior));
+  const kept = keptRuns(runs);
+  const block = renderReceiptBlock(receipt) + (kept.length ? '\n```' + RUNS_FENCE + '\n' + kept.map(r => JSON.stringify(r)).join('\n') + '\n```\n' : '');
+  if (ex.found && splitAgentNotes(body).notes === null) {
+    const rest = body.replace(BLOCK_RE, '').replace(RUNS_RE, '').replace(/^\s+/, '');
+    return block + (rest ? '\n' + rest : '');
+  }
+  const rest = body.replace(LEGACY_TOP_RE, '');
+  const notes = (splitAgentNotes(rest).notes ?? '').replace(STRIP_RE, '').trim();
+  return withAgentNotes(rest.replace(/^\s+/, ''), (notes ? notes + '\n\n' : '') + block);
 }
 
 /** The receipt's `issues` object from a gstack-issue-links --out or --json file (its other keys are preview-only). */
@@ -119,15 +244,98 @@ export function receiptSummaryLine(r: ShipReceipt): string {
   if (r.predecessor) parts.push(`predecessor=${r.predecessor.slice(0, 12)}`);
   if (r.session_kind) parts.push(`session_kind=${r.session_kind}`);
   if (r.artifacts_consumed) parts.push(`artifacts_consumed=${r.artifacts_consumed}`);
+  if (typeof r.calls === 'number') parts.push(`calls=${r.calls}`);
   if (r.review_depth && typeof r.review_depth.depth === 'string') parts.push(`depth=${r.review_depth.depth}`);
   if (r.approval) parts.push(`approval=${approvalSummary(r.approval)}`);
   const loop = parseReviewLoop(r.review_loop);
   if (loop) parts.push(`passes=${loop.passes} blocking_found=${loop.blocking_found} deferred=${loop.deferred}`
-    + (loop.fix_checks ? ` fix_checks=${loop.fix_checks}` : '') + (loop.dispatches ? ` dispatches=${Object.values(loop.dispatches).reduce((a, c) => a + c, 0)}` : ''));
+    + (loop.fix_checks ? ` fix_checks=${loop.fix_checks}` : '') + (loop.rounds !== undefined ? ` rounds=${loop.rounds}` : '') + (loop.dispatches ? ` dispatches=${Object.values(loop.dispatches).reduce((a, c) => a + c, 0)}` : ''));
   if (r.carry && typeof r.carry.from === 'string') parts.push(`carried_from=${r.carry.from.slice(0, 12)}`);
+  if (Array.isArray(r.ci_carried) && r.ci_carried.length) {
+    const runs = new Map<string, { files: number; attempts: number[] }>();
+    for (const c of r.ci_carried) {
+      const key = `${c.run}/${c.attempt}`;
+      const seen = runs.get(key) ?? { files: 0, attempts: [] };
+      runs.set(key, { files: Math.max(seen.files, typeof c.rerun === 'number' ? c.rerun : 0), attempts: [...seen.attempts, ...(Array.isArray(c.attempts) ? c.attempts : [])] });
+    }
+    parts.push(`ci_carried=${r.ci_carried.map(c => `${c.lane}:${c.run}/${c.attempt}`).join(',')}${rerunMarker([...runs.values()])}${r.ci_carried.some(c => c.tree_source === 'job-log') ? ' tree_source=job-log' : ''}`);
+  }
+  if (r.base_red && typeof r.base_red.base === 'string') parts.push(`base_red=${r.base_red.base.slice(0, 12)}`);
   return `SHIP_RECEIPT: ${oneLine(parts.join(' '))}`;
 }
 
+const PLAIN_RECEIPT_LINE_RE = /^( {0,3}(?:[-*][ \t]+)?)(`?)SHIP_RECEIPT:[ \t]+(.*?)\2([ \t]*)$/;
+const PLAIN_FENCE_OPEN_RE = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})/;
+
+function closesFenceLine(fence: string, line: string): boolean {
+  const ch = fence[0] === '`' ? '`' : '~';
+  return new RegExp(`^[ \t]*(?:>[ \t]*)*${ch}{${fence.length},}\\s*$`).test(line);
+}
+
+/**
+ * Sync any plain-text `SHIP_RECEIPT: ... head=<old> ...` line outside fenced or 4-space indented code blocks
+ * with the carried receipt's canonical `receiptSummaryLine(receipt)` (keeping tree, version, base, depth,
+ * and carried_from in lockstep with the fenced receipt), leaving unrelated receipt lines untouched.
+ */
+export function syncPlainShipReceiptLine(body: string, receipt: ShipReceipt, priorHeads: readonly string[]): string {
+  const heads = priorHeads.map(h => h.toLowerCase()).filter(h => /^[0-9a-f]{7,64}$/.test(h));
+  if (!heads.length) return body;
+  const summary = receiptSummaryLine(receipt);
+  const rawLines = body.split(/(?<=\r\n|\n|\r)/);
+  let fence: string | null = null;
+  let changed = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i]!;
+    const lm = /^([\s\S]*?)(\r\n|\n|\r)?$/.exec(raw)!;
+    const line = lm[1]!;
+    const eol = lm[2] ?? '';
+    if (fence !== null) {
+      if (closesFenceLine(fence, line)) fence = null;
+      continue;
+    }
+    const open = PLAIN_FENCE_OPEN_RE.exec(line);
+    if (open && !(open[1]![0] === '`' && line.slice(open[0].length).includes('`'))) { fence = open[1]!; continue; }
+    const m = PLAIN_RECEIPT_LINE_RE.exec(line);
+    if (!m) continue;
+    const [, prefix, tick, rest, suffix] = m;
+    const prMatch = /(?:^|[ \t])pr=([^\s]+)/.exec(rest!);
+    if (prMatch && receipt.pr !== undefined && prMatch[1] !== '-' && prMatch[1] !== String(receipt.pr)) continue;
+    const headMatch = /(?:^|[ \t])head=([0-9a-f]{7,64})(?=[ \t]|$)/i.exec(rest!);
+    if (!headMatch) continue;
+    const oldHead = headMatch[1]!.toLowerCase();
+    if (!heads.some(h => h === oldHead || h.startsWith(oldHead) || oldHead.startsWith(h))) continue;
+    const nextLine = `${prefix}${tick}${summary}${tick}${suffix}${eol}`;
+    if (nextLine !== raw) { rawLines[i] = nextLine; changed = true; }
+  }
+  return changed ? rawLines.join('') : body;
+}
+
+/** A risk-class PR (R51): the receipt's review depth has class gate or a risk class. */
+export const riskClassReceipt = (r: ShipReceipt | undefined) => r?.review_depth?.class === 'gate' || !!r?.review_depth?.risk?.length;
+
+/** What ready found for the READY tail: its TRIAL_MERGES lines. */
+export interface ReadyTail { trialMerges: string[] }
+
+/**
+ * The rest of the READY block (GSTA-258 E1: the ready output is the whole READY): the receipt's review loop, ready's trial
+ * merges, and the Attention section, which opens with the receipt's risk class; the lane lists what needs a decision under it.
+ */
+export function readyTailLines(r: ShipReceipt | undefined, t: ReadyTail = { trialMerges: [] }): string[] {
+  const loop = parseReviewLoop(r?.review_loop);
+  const opt = (k: keyof ReviewLoopReceipt) => (loop?.[k] ? ` ${k}=${loop[k]}` : '');
+  const cls = r && !r.review_depth ? 'risk class unknown: the receipt records no review_depth'
+    : riskClassReceipt(r) ? `risk class: ${oneLine([r?.review_depth?.class === 'gate' ? 'gate' : '', ...(r?.review_depth?.risk ?? [])].filter(Boolean).join(', '))}`
+    : 'not a risk class';
+  return [
+    loop ? `REVIEW_LOOP: passes=${loop.passes} blocking_found=${loop.blocking_found} deferred=${loop.deferred} noted=${loop.noted ?? 0} fixed=${loop.fixed ?? 0}${opt('unrecorded')}${opt('unbound')}${opt('fix_checks')}` : 'REVIEW_LOOP: none in the receipt',
+    ...(r?.ruled_notes ?? []).map(n => `RULED_NOTE: ${oneLine(ruledNoteText(n))}`),
+    ...(r?.gate_dispositions ?? []).map(d => `GATE_DISPOSITION: ${oneLine(gateDispositionText(d))}`),
+    ...laneExceptionBodyLines(r?.ci_carried).map(l => `TEST_LANE_EXCEPTION: ${oneLine(l.slice('Test-lane exception: '.length))}`),
+    ...(t.trialMerges.length ? t.trialMerges : ['TRIAL_MERGES: MISSING: ready did not check the open PRs that share a file (rule 14)']),
+    'Attention:',
+    cls,
+  ];
+}
 
 // ---------------------------------------------------------------------------
 // carry: the receipt follows a head whose product diff is unchanged
@@ -136,18 +344,19 @@ export function receiptSummaryLine(r: ShipReceipt): string {
  * Paths whose change never invalidates a /ship verdict on its own: tests (the
  * reviewed product code is what the verdict covers; CI at the new head reruns
  * them, unreviewed) and release metadata (the version stamp, the changelog, the
- * agents digest). A repo extends the lists through its ship policy
- * (`stamp_files`, `stamp_paths`, `release_outputs`, `changelog`); lockfiles are
+ * agents digest, and under `changelog_fragments` each `<dir>/<slug>.md` fragment). A repo
+ * extends the lists through its ship policy (`stamp_files`, `stamp_paths`, `release_outputs`,
+ * `changelog`, `changelog_fragments.dir`); lockfiles are
  * product unless the policy names them, because a dependency change is a
  * product change. The test globs name code extensions only: an API contract
  * such as `openapi.spec.yaml` is product.
  */
 const TEST_CODE_EXTENSIONS = ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'rb', 'py', 'go', 'rs', 'java', 'kt', 'swift', 'dart', 'php', 'cs'];
-export const CARRY_TEST_GLOBS: readonly string[] = [
-  'test/**', 'tests/**', 'spec/**', '__tests__/**', 'e2e/**', 'cypress/**', '**/__tests__/**',
+export const CARRY_TEST_CODE_GLOBS: readonly string[] = [
   ...TEST_CODE_EXTENSIONS.flatMap(ext => [`**/*.test.${ext}`, `**/*.spec.${ext}`]),
   '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/*_spec.rb', '**/*Test.java', '**/*Tests.swift',
 ];
+export const CARRY_TEST_GLOBS: readonly string[] = ['test/**', 'tests/**', 'spec/**', '__tests__/**', 'e2e/**', 'cypress/**', '**/__tests__/**', ...CARRY_TEST_CODE_GLOBS];
 export const CARRY_METADATA_GLOBS: readonly string[] = ['VERSION', 'CHANGELOG.md', 'package.json', 'agents-digest/**'];
 /** How many differing product paths a RECEIPT_CARRY_PRODUCT_CHANGED refusal names, and how far the per-path patch-id walk goes. */
 export const CARRY_NAMED_PATHS = 20;
@@ -168,6 +377,16 @@ export interface CarryPlanInput {
   rangeDiff: string;
   /** The base the receipt was reviewed against when it differs from the carry's (a stack parent that landed, #3570): productPatchId.from is then the recorded diff against it. */
   retargetedFrom?: string;
+  /** A commit inside the reviewed range whose product change the base already holds (a stack parent that squash-merged under a receipt written against the base, GST-1199): productPatchId.from is then the range from it. */
+  stackParent?: string;
+  /** A clean scoped review of product paths the base merge spliced (comparePath 'spliced', lib/ship-patch.ts, GST-2975): the carry reason it adds. */
+  scopedReview?: string;
+  /** Product paths whose own added and removed lines, modes and symlink targets are the reviewed bytes and whose only difference is base context next to them (comparePath 'context', GST-3562 G): reviewed, with CI on HEAD as the check. */
+  baseContext?: string[];
+  /** Stamp files the branch changed as product whose only change since the reviewed head is a stamp on the branch's own rows, the base untouched, and without which the two product patches match (GST-980). */
+  stampedRows?: string[];
+  /** Product paths whose change since the reviewed head is only branch hunks the base landed byte for byte (absorbedByBase, lib/ship-patch.ts, HARN-172): the reviewed change replayed onto the base, nothing unreviewed. */
+  absorbed?: string[];
 }
 export interface CarryRecord { from: string; reason: string; product_patch_id: string; changed_paths: string[]; merge_commits: number; range_diff: string; covers: string[]; reruns: string[]; trees?: string[]; ancestry?: 'linear' | 'rewritten' }
 export type CarryPlan = { ok: true; carry: CarryRecord } | { ok: false; code: 'RECEIPT_CARRY_PRODUCT_CHANGED' | 'RECEIPT_CARRY_REFUSED' | 'RECEIPT_CARRY_TREE_MISMATCH'; message: string };
@@ -176,35 +395,38 @@ const CARRY_RERUNS = ['CI at head (gstack-ship-queue ready requires it); test an
 
 /**
  * The file's text at the reviewed head and at HEAD, with the release version each head carries (from `VERSION`, else
- * `package.json`) and the base policy's `stamp_patterns` templates.
+ * `package.json`) and the base policy's `stamp_patterns` templates and `stamp_placeholders`.
  */
-export interface CarryChange { before: string | null; after: string | null; oldVersion?: string | null; newVersion?: string | null; templates?: readonly string[] }
+export interface CarryChange { before: string | null; after: string | null; oldVersion?: string | null; newVersion?: string | null; templates?: readonly string[]; side?: BranchSide; placeholders?: readonly string[] }
 
 /**
  * A policy-named stamp path's change is a stamp when the new text reads as the
  * old text once every new version in it is the old one, or when every changed
  * line is a stamp-form rewrite to the new version (`stampOnlyLine`: the old
- * version or a newer tentative `*_KEY_VERSION` the slot stamp moved, #3512): the rule
+ * version or a newer tentative `*_KEY_VERSION` the slot stamp moved, #3512, and
+ * on a line the branch added itself, `side`, the fork version or newer, GST-963; with a kept VERSION only such a line,
+ * GST-980): the rule
  * the tree receipt applies to the same `stamp_paths`, `stamp_files` and
  * `release_outputs` before the train accepts a stamp commit. No version
- * change, or a file missing on either side, is not a stamp.
+ * change outside the branch's own lines, or a file missing on either side, is not a stamp.
  */
 export function stampOnlyText(change: CarryChange): boolean {
   const { before, after, oldVersion, newVersion } = change;
-  if (before === null || after === null || !oldVersion || !newVersion || oldVersion === newVersion) return false;
+  if (before === null || after === null || !oldVersion || !newVersion || (oldVersion === newVersion && !change.side)) return false;
   // Digit-bounded: replacing 1.2.3 inside 11.2.3 or 1.2.34 would read a different version's stamp as this one's.
   const escaped = newVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (after.replace(new RegExp(`(?<![0-9])${escaped}(?![0-9])`, 'g'), oldVersion) === before) return true;
+  if (oldVersion !== newVersion && after.replace(new RegExp(`(?<![0-9])${escaped}(?![0-9])`, 'g'), oldVersion) === before) return true;
   const was = before.split('\n');
   const now = after.split('\n');
   if (was.length !== now.length) return false;
   const changed = was.map((line, i) => i).filter(i => was[i] !== now[i]);
-  return changed.length > 0 && changed.every(i => stampOnlyLine(was[i]!, now[i]!, oldVersion, newVersion, change.templates ?? []));
+  return changed.length > 0 && changed.every(i => stampOnlyLine(was[i]!, now[i]!, oldVersion, newVersion, change.templates ?? [], change.side, i + 1, change.placeholders ?? []));
 }
 
 /**
- * One changed path's carry class. The changelog and the agents digest are
- * metadata. A manifest (`package.json`, `VERSION`) is metadata only while its
+ * One changed path's carry class. The changelog, the agents digest and, when the
+ * base policy names `changelog_fragments.dir` (`extra.fragments`), each fragment
+ * directly under it except its README are metadata. A manifest (`package.json`, `VERSION`) is metadata only while its
  * from..head change is a version stamp and nothing else (`versionStampOnly`): a
  * dependency, a script or a new key is product. A path the policy names under
  * `stamp_files`, `stamp_paths` or `release_outputs` is metadata only while its
@@ -213,9 +435,10 @@ export function stampOnlyText(change: CarryChange): boolean {
  * the tree receipt. `change` carries the texts; a caller without them gets the
  * list-only answer.
  */
-export function classifyCarryPath(rel: string, extra: { metadata?: readonly string[]; outputs?: readonly string[] } = {}, change?: CarryChange): CarryClass {
+export function classifyCarryPath(rel: string, extra: { metadata?: readonly string[]; outputs?: readonly string[]; fragments?: string } = {}, change?: CarryChange): CarryClass {
   const stamp = () => !change || (stampFileKind(rel) ? versionStampOnly(rel, change.before, change.after).stampOnly : stampOnlyText(change));
   if (matchesAny(CARRY_METADATA_GLOBS, rel)) return !change || !stampFileKind(rel) || versionStampOnly(rel, change.before, change.after).stampOnly ? 'metadata' : 'product';
+  if (extra.fragments && rel !== `${extra.fragments}/${FRAGMENT_README}` && matchesAny([`${extra.fragments}/*.md`], rel)) return 'metadata';
   if (matchesAny(extra.outputs ?? [], rel)) return 'generated';
   if (matchesAny(extra.metadata ?? [], rel)) return stamp() ? 'metadata' : 'product';
   if (matchesAny(CARRY_TEST_GLOBS, rel)) return 'test';
@@ -227,15 +450,22 @@ export function classifyCarryPath(rel: string, extra: { metadata?: readonly stri
  * against the base has the same patch-id at both heads, which is what a
  * conflict-only base merge, a test-only fix or a release-metadata change
  * leaves behind. A product patch that differs is RECEIPT_CARRY_PRODUCT_CHANGED,
- * whatever else changed.
+ * whatever else changed, unless every difference is base context next to byte-identical own hunks
+ * (`baseContext`, GST-3562 G), a spliced hunk whose scoped review came back clean (`scopedReview`), or a stamp on the
+ * branch's own rows in a stamp file the branch also changed as product (`stampedRows`, GST-980).
  */
 export function planCarry(input: CarryPlanInput): CarryPlan {
-  if (input.productPatchId.from !== input.productPatchId.head) {
+  if (input.productPatchId.from !== input.productPatchId.head && (input.changedProduct.length || (!input.scopedReview && !input.stampedRows?.length && !input.baseContext?.length && !input.absorbed?.length))) {
     const named = input.changedProduct.slice(0, CARRY_NAMED_PATHS);
     return { ok: false, code: 'RECEIPT_CARRY_PRODUCT_CHANGED', message: `product diff changed between ${input.from.slice(0, 12)} and ${input.head.slice(0, 12)}: ${named.join(', ') || 'patch-id differs'}${input.changedProduct.length > named.length ? ` (+${input.changedProduct.length - named.length} more)` : ''}` };
   }
-  const reasons: string[] = input.retargetedFrom ? [`stack parent ${input.retargetedFrom} landed`] : [];
+  const parent = input.retargetedFrom ?? input.stackParent?.slice(0, 12);
+  const reasons: string[] = parent ? [`stack parent ${parent} landed`] : [];
   if (input.mergeCommits > 0) reasons.push(input.mergeCommits === 1 ? 'base merge' : `${input.mergeCommits} base merges`);
+  if (input.baseContext?.length && input.productPatchId.from !== input.productPatchId.head) reasons.push(`base context moved next to unchanged own lines (${input.baseContext.slice(0, CARRY_NAMED_PATHS).join(', ')}${input.baseContext.length > CARRY_NAMED_PATHS ? ` (+${input.baseContext.length - CARRY_NAMED_PATHS} more)` : ''}; CI at head checks it)`);
+  if (input.scopedReview && input.productPatchId.from !== input.productPatchId.head) reasons.push(input.scopedReview);
+  if (input.absorbed?.length && input.productPatchId.from !== input.productPatchId.head) reasons.push(`branch hunks the base landed identically (${input.absorbed.slice(0, CARRY_NAMED_PATHS).join(', ')}${input.absorbed.length > CARRY_NAMED_PATHS ? ` (+${input.absorbed.length - CARRY_NAMED_PATHS} more)` : ''}; the reviewed change replayed onto the base)`);
+  if (input.stampedRows?.length && input.productPatchId.from !== input.productPatchId.head) reasons.push(`a stamp on the branch's own rows (${input.stampedRows.join(', ')})`);
   if (input.testPatchId.from !== input.testPatchId.head) reasons.push('test-only change');
   if (input.changed.some(c => c.class === 'metadata')) reasons.push('release metadata');
   if (input.changed.some(c => c.class === 'generated')) reasons.push('regenerated outputs');
@@ -248,6 +478,69 @@ export function planCarry(input: CarryPlanInput): CarryPlan {
       covers: CARRY_COVERS, reruns: CARRY_RERUNS, ancestry: 'linear',
     },
   };
+}
+
+/** How many base commits since the fork heldBy tries after a conflicted base tip, newest first. */
+export const HELD_WALK = 200;
+
+/**
+ * The base commit that holds `commit`'s own change (GST-1199, GST-1399; finish's landed stack parent and landedStackParent): merging `commit` into it changes no path in
+ * `pathspec`. The current base is tried first. When that merge conflicts (the base edited the landed lines afterwards),
+ * the commits on its first-parent history since the fork that touched every path of the change are tried newest first,
+ * so a squash the base later edited is still found. A change with no path of its own is held by no commit (any base
+ * trivially holds it), and a conflict inside `pathspec` is never held (one only in excluded release metadata, like a
+ * train's VERSION restamp, is). Null when none within HELD_WALK holds it or git cannot tell.
+ */
+export function heldBy(repoRoot: string, commit: string, currentBase: string, pathspec: readonly string[]): string | null {
+  const run = (args: string[]) => spawnSync('git', ['-c', 'core.quotepath=off', ...args], { cwd: repoRoot, encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
+  const fork = run(['merge-base', currentBase, commit]).stdout.trim();
+  const own = fork ? run(['diff', '-z', '--name-only', '--no-renames', fork, commit, '--', ...pathspec]) : null;
+  const paths = own?.status === 0 ? own.stdout.split('\0').filter(Boolean) : [];
+  if (!paths.length) return null;
+  const holds = (at: string): 'held' | 'conflict' | 'no' => {
+    const merged = run(['merge-tree', '--write-tree', '--no-messages', '--name-only', '-z', at, commit]);
+    const [tree, ...conflicted] = merged.status === 0 || merged.status === 1 ? merged.stdout.split('\0').filter(Boolean) : [];
+    const mb = conflicted.length ? run(['merge-base', at, commit]).stdout.trim() : '';
+    const theirs = mb ? run(['diff', '-z', '--name-only', '--no-renames', mb, commit, '--', ...pathspec]) : null;
+    const clean = !conflicted.length || (theirs?.status === 0 && !theirs.stdout.split('\0').some(p => conflicted.includes(p)));
+    if (tree && clean && run(['diff', '--quiet', at, tree, '--', ...pathspec]).status === 0) return 'held';
+    return merged.status === 1 ? 'conflict' : 'no';
+  };
+  const tip = holds(currentBase);
+  if (tip !== 'conflict') return tip === 'held' ? currentBase : null;
+  const log = run(['log', '--first-parent', '-z', '--format=%x01%H', '--name-only', '--no-renames', `--max-count=${HELD_WALK}`, `${fork}..${currentBase}`, '--', ...paths.map(p => `:(top,literal)${p}`)]);
+  if (log.status !== 0) return null;
+  for (const entry of log.stdout.split('\x01').filter(Boolean)) {
+    const [at, ...names] = entry.split(/[\n\0]/).filter(Boolean);
+    if (at && at !== currentBase && paths.every(p => names.includes(p)) && holds(at) === 'held') return at;
+  }
+  return null;
+}
+
+/** How many commits of the reviewed range landedStackParent tries, newest first. */
+export const STACK_PARENT_WALK = 100;
+
+/**
+ * The newest commit inside the reviewed range (rangeBase..reviewed, the reviewed head itself excluded) whose product
+ * change the current base already holds: merging it into currentBase, or into the base commit that landed it when the
+ * base edited those lines since (heldBy, GST-1399), changes no product path. That is a stack parent
+ * that squash-merged (or merged) into the base after the receipt was written against the base (GST-1199). A commit with no
+ * product change of its own (a test-first commit) is no parent, since any base trivially holds it, and neither is a commit
+ * rangeBase already held: a parent that landed before the review is part of the reviewed base, so measuring from it drops
+ * nothing and compares the wrong range (yc-software/qm#3457, GST-3315). That last skip is for a reviewed range (the receipt check
+ * and Step 11.5); `reviewedRange` false drops it, for land's commit message, whose range starts at a merge base the child's merge of
+ * the base moved past its parent's squash. Null when no commit within STACK_PARENT_WALK qualifies or git cannot tell; a conflicted
+ * product path is never held.
+ */
+export function landedStackParent(repoRoot: string, s: { rangeBase: string; reviewed: string; currentBase: string }, product: readonly string[], reviewedRange = true): string | null {
+  const run = (args: string[]) => spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
+  const commits = run(['rev-list', '--topo-order', `--max-count=${STACK_PARENT_WALK + 1}`, `${s.rangeBase}..${s.reviewed}`]);
+  if (commits.status !== 0) return null;
+  for (const commit of commits.stdout.split('\n').filter(c => c && c !== s.reviewed)) {
+    if (run(['diff', '--quiet', s.rangeBase, commit, '--', ...product]).status !== 1) continue;
+    if (heldBy(repoRoot, commit, s.currentBase, product) && !(reviewedRange && heldBy(repoRoot, commit, s.rangeBase, product))) return commit;
+  }
+  return null;
 }
 
 export interface TreeCarryInput {
@@ -267,10 +560,10 @@ export interface TreeCarryInput {
  */
 export function planTreeCarry(input: TreeCarryInput): CarryPlan {
   if (!input.coveredTrees.includes(input.headTree)) {
-    return { ok: false, code: 'RECEIPT_CARRY_TREE_MISMATCH', message: `the receipt's head ${input.from.slice(0, 12)} is not an ancestor of HEAD ${input.head.slice(0, 12)} (rebased or force-pushed), and HEAD's tree ${input.headTree.slice(0, 12)} is not a tree the receipt covers (${input.coveredTrees.map(t => t.slice(0, 12)).join(', ') || 'none recorded'}); the receipt is unchanged: run /ship on ${input.head.slice(0, 12)}` };
+    return { ok: false, code: 'RECEIPT_CARRY_TREE_MISMATCH', message: `the receipt's head ${input.from.slice(0, 12)} is not an ancestor of HEAD ${input.head.slice(0, 12)} (rebased or force-pushed), and HEAD's tree ${input.headTree.slice(0, 12)} is not a tree the receipt covers (${input.coveredTrees.map(t => t.slice(0, 12)).join(', ') || 'none recorded'}); the receipt is unchanged: run /gstack-ship on ${input.head.slice(0, 12)}` };
   }
   if (input.productPatchId.recorded !== input.productPatchId.head) {
-    return { ok: false, code: 'RECEIPT_CARRY_PRODUCT_CHANGED', message: `HEAD ${input.head.slice(0, 12)} has the reviewed tree, but its product diff against the current base differs from the one reviewed at ${input.from.slice(0, 12)} (the base itself moved under it); the receipt is unchanged: run /ship on ${input.head.slice(0, 12)}` };
+    return { ok: false, code: 'RECEIPT_CARRY_PRODUCT_CHANGED', message: `HEAD ${input.head.slice(0, 12)} has the reviewed tree, but its product diff against the current base differs from the one reviewed at ${input.from.slice(0, 12)} (the base itself moved under it); the receipt is unchanged: run /gstack-ship on ${input.head.slice(0, 12)}` };
   }
   return {
     ok: true,
@@ -299,6 +592,14 @@ export function carryReceipt(receipt: ShipReceipt, head: string, carry: CarryRec
   return orderReceipt({ ...receipt, head, head_tree: at.tree, product_patch_id: at.productPatchId || 'none', carry: { ...merged, ...(trees.length ? { trees } : {}) } });
 }
 
+/** The `open` blockers of a `--review-loop` record (gstack-review-scope summary) that no owner ruling closes: write refuses a receipt while any is left (GST-3075). A ruling names the finding by its ledger id or its fingerprint, and with `onHead` counts only when its head is the receipt head or an ancestor of it. */
+export function unruledOpenBlockers(loop: Record<string, unknown> | undefined, ruled: ReadonlyArray<{ finding: string; head?: string }>, onHead?: (head: string) => boolean): string[] {
+  const open = (Array.isArray(loop?.open) ? loop.open : []).flatMap((o: unknown) => typeof o === 'string' ? [{ id: o, names: [o] }]
+    : o && typeof o === 'object' && typeof (o as any).id === 'string' ? [{ id: (o as any).id as string, names: [(o as any).id, (o as any).fingerprint].filter((n): n is string => typeof n === 'string') }] : []);
+  const live = ruled.filter(n => !onHead || (typeof n.head === 'string' && onHead(n.head)));
+  return open.filter(o => !live.some(n => fingerprintAliases(n.finding).some(alias => o.names.includes(alias)))).map(o => o.id);
+}
+
 /** The loop counters the factory scorecard reads (passes, blocking_found, deferred), as `write --review-loop` records them. */
 export type ReviewLoopReceipt = NonNullable<ShipReceipt['review_loop']>;
 export function parseReviewLoop(value: unknown): ReviewLoopReceipt | undefined {
@@ -312,7 +613,13 @@ export function parseReviewLoop(value: unknown): ReviewLoopReceipt | undefined {
   if (n('fixed') !== undefined) out.fixed = n('fixed');
   if (typeof v.scope === 'string') out.scope = v.scope.slice(0, 20);
   if (n('fix_checks') !== undefined) out.fix_checks = n('fix_checks');
+  if (n('rounds') !== undefined) out.rounds = n('rounds');
+  if (n('scoped')) out.scoped = n('scoped');
   if (n('est_input_tokens') !== undefined) out.est_input_tokens = n('est_input_tokens');
+  if (n('unrecorded')) out.unrecorded = n('unrecorded');
+  if (n('ledgers_read')) out.ledgers_read = n('ledgers_read');
+  const unbound = Array.isArray(v.unbound) ? v.unbound.length : n('unbound');
+  if (unbound) out.unbound = unbound;
   if (v.dispatches && typeof v.dispatches === 'object' && !Array.isArray(v.dispatches)) {
     const d = Object.fromEntries(Object.entries(v.dispatches as Record<string, unknown>)
       .filter(([k, c]) => /^[a-z][a-z0-9-]{0,39}$/.test(k) && typeof c === 'number' && Number.isInteger(c) && c >= 0).slice(0, 12)) as Record<string, number>;
@@ -358,8 +665,9 @@ export function computeCensus(repo: string, since: string, prs: CensusPr[], coho
     rows.push({ number: pr.number, session_kind: r.session_kind ?? null, artifacts_consumed: r.artifacts_consumed ?? null, run: r.run ?? null, thread: r.thread ?? null, valid: true });
     const kind = r.session_kind ?? 'unknown';
     byKind[kind] = (byKind[kind] ?? 0) + 1;
-    if (r.run && seenRuns.has(r.run)) continue;
-    if (r.run) { seenRuns.add(r.run); runs.add(r.run); }
+    const id = r.run ? runId(r.run) : undefined;
+    if (id && seenRuns.has(id)) continue;
+    if (id) { seenRuns.add(id); runs.add(id); }
     if (r.thread) threads.add(r.thread);
     if (kind === 'unattended') unattended += 1;
     if (consumedCount(r.artifacts_consumed) > 0) { consumed += 1; if (r.thread) consumedThreads.add(r.thread); }

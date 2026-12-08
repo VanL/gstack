@@ -9,14 +9,15 @@ import { describe, expect, test } from 'bun:test';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { frontmatterList } from '../lib/skill-triggers';
 import { QUESTIONS } from '../scripts/question-registry';
 import { generateUpgradeCheck } from '../scripts/resolvers/preamble/generate-upgrade-check';
 
 const ROOT = path.resolve(import.meta.dir, '..');
-const CORE = ['/office-hours', '/review', '/qa', '/ship'];
-const NON_CORE_SAMPLE = ['/investigate', '/plan-ceo-review', '/design-review', '/retro'];
+const CORE = ['/office-hours', '/review', '/qa', '/gstack-ship'];
+const NON_CORE_SAMPLE = ['/benchmark', '/plan-ceo-review', '/design-review', '/retro'];
 // The one place the core block may name non-core skills: the rule that says to name them for the user to type.
-const TYPE_IT_RULE = 'under `core`, name `/browse` or `/investigate` for the user to type instead of\ninvoking it.';
+const TYPE_IT_RULE = 'under `core`, name `/browse` for the user to type instead of\ninvoking it.';
 
 const routerTmpl = fs.readFileSync(path.join(ROOT, 'SKILL.md.tmpl'), 'utf-8');
 const routerOut = fs.readFileSync(path.join(ROOT, 'SKILL.md'), 'utf-8');
@@ -52,7 +53,7 @@ describe('proactive core set: every skill preamble', () => {
 
   test('the steady-state rule names the four core skills under core, scopes the setting to unasked suggestions, carves out only named skills, and keeps the marker the order test reads', () => {
     expect(line).toMatch(/^If `PROACTIVE` is `off`/);
-    expect(line).toContain('`core`: only /office-hours, /review, /qa, /ship');
+    expect(line).toContain('`core`: only /office-hours, /review, /qa, /gstack-ship');
     expect(line).toContain('`all`: any');
     expect(line).toContain('suggest no skills unasked, nor ask');
     expect(line).toContain('Skills the user names or this one invokes run');
@@ -60,11 +61,13 @@ describe('proactive core set: every skill preamble', () => {
     for (const skill of NON_CORE_SAMPLE) expect(line).not.toContain(skill);
   });
 
-  test('a generated core skill and a generated non-core skill both carry it (it is the same preamble)', () => {
-    for (const skill of ['review', 'investigate']) {
-      const out = fs.readFileSync(path.join(ROOT, skill, 'SKILL.md'), 'utf-8');
-      expect(out).toContain('`core`: only /office-hours, /review, /qa, /ship');
+  test('a generated core skill and a generated non-core skill both point to the shared preamble reference carrying it', () => {
+    for (const skill of ['review', 'retro']) {
+      const out = fs.readFileSync(path.join(ROOT, skill, 'sections', 'preamble.md'), 'utf-8');
+      expect(out).toContain('references/preamble-full.md');
     }
+    const fullRef = fs.readFileSync(path.join(ROOT, 'references', 'preamble-full.md'), 'utf-8');
+    expect(fullRef).toContain('`core`: only /office-hours, /review, /qa, /gstack-ship');
   });
 });
 
@@ -84,7 +87,7 @@ describe('proactive core set: the one-time prompt and the registry', () => {
     expect(QUESTIONS['preamble-proactive-behavior'].options).toEqual(['core', 'all', 'off']);
   });
 
-  test('the first-run and first-loop tips name only core skills (negative control: no /spec or /investigate tip; the off gating is proven by running the script in proactive-skill-start.test.ts)', () => {
+  test('the first-run and first-loop tips name only core skills (negative control: no /spec or /benchmark tip; the off gating is proven by running the script in proactive-skill-start.test.ts)', () => {
     const tips = skillStart.slice(skillStart.indexOf('if [ "$_ACTIVATED" = "no" ]; then'), skillStart.indexOf('# Routing injection'));
     for (const skill of NON_CORE_SAMPLE.concat(['/spec', '/plan-eng-review'])) expect(tips).not.toContain(skill);
     for (const skill of CORE) expect(tips).toContain(skill);
@@ -127,7 +130,7 @@ describe('proactive core set: every surface names the same four skills and three
   const docsSkills = fs.readFileSync(path.join(ROOT, 'docs', 'skills.md'), 'utf-8');
   const docsSkillsAt = docsSkills.indexOf('## Proactive skill suggestions');
   const surfaces: Record<string, string> = {
-    'bin/gstack-config header': configSrc.slice(configSrc.indexOf('# proactive:'), configSrc.indexOf('# routing_declined:')),
+    'bin/gstack-config header': configSrc.slice(configSrc.indexOf('# proactive:'), configSrc.indexOf('# ─── Telemetry')),
     'bin/gstack-config lookup_default': configSrc.slice(configSrc.indexOf('lookup_default()')).match(/^\s*proactive\).*$/m)?.[0] ?? '',
     'SKILL.md.tmpl core block': routerTmpl.slice(routerTmpl.indexOf('If `PROACTIVE` is `core` (default)'), routerTmpl.indexOf('If `PROACTIVE` is `all`')).replace(TYPE_IT_RULE, ''),
     'preamble rule': generateUpgradeCheck({ paths: { skillRoot: '~/.claude/skills/gstack' } } as never),
@@ -149,5 +152,41 @@ describe('proactive core set: every surface names the same four skills and three
     expect(surfaces['docs/proactive.md']).toContain('`true` and `false`');
     for (const value of ['all', 'off', 'core']) expect(surfaces['docs/proactive.md']).toContain(`gstack-config set proactive ${value}`);
     expect(routerTmpl.replace(/\s+/g, ' ')).toContain('`gstack-config set proactive core` restores the default');
+  });
+});
+
+/**
+ * Value: protects=the four core skills, the ones gstack routes by plain speech
+ * under the core default, carry their own `triggers:` phrases where hosts read
+ * them: at least one in the Claude catalog one-liner, every one in the full
+ * description other hosts keep, and no core one-liner phrase in another
+ * skill's one-liner; fails_when=a core lead or description loses its trigger
+ * phrases, or a trigger phrase also matches another skill's catalog entry;
+ * why_new=#2118: `triggers:` was metadata no host reads, and no test tied it
+ * to a description; seam=none; no_claim=how a host ranks or picks skills
+ * (static text, no model run)
+ */
+describe('proactive core set: core skills carry their trigger phrases (#2118)', () => {
+  const norm = (s: string) => s.replace(/\s+/g, ' ').toLowerCase();
+  const description = (md: string): string => {
+    const fm = md.slice(0, md.indexOf('\n---', 4));
+    const block = fm.match(/^description:\s*\|\s*\n((?:[ \t]+.*\n|\n)+)/m)?.[1];
+    return norm(block ?? fm.match(/^description:\s*(.+)$/m)?.[1]?.replace(/^"|"$/g, '') ?? '');
+  };
+  const skillDirs = fs.readdirSync(ROOT).filter(dir => fs.existsSync(path.join(ROOT, dir, 'SKILL.md.tmpl')) && fs.existsSync(path.join(ROOT, dir, 'SKILL.md')));
+  const catalog = Object.fromEntries(skillDirs.map(dir => [dir, description(fs.readFileSync(path.join(ROOT, dir, 'SKILL.md'), 'utf-8'))]));
+
+  test.each(CORE.map(s => s.slice(1).replace(/^gstack-/, '')))('%s: every trigger phrase is in its full description, and one is in its catalog one-liner that no other one-liner carries', (skill) => {
+    const tmpl = fs.readFileSync(path.join(ROOT, skill, 'SKILL.md.tmpl'), 'utf-8');
+    const triggers = frontmatterList(tmpl, 'triggers').map(norm);
+    expect(triggers.length).toBeGreaterThan(0);
+    const full = description(tmpl);
+    for (const phrase of triggers) expect(full, `${skill} full description lacks "${phrase}"`).toContain(phrase);
+    const inCatalog = triggers.filter(phrase => catalog[skill].includes(phrase));
+    expect(inCatalog.length, `${skill} one-liner "${catalog[skill]}" carries none of ${triggers.join(', ')}`).toBeGreaterThan(0);
+    for (const phrase of inCatalog) {
+      const others = skillDirs.filter(dir => dir !== skill && catalog[dir].includes(phrase));
+      expect(others, `"${phrase}" also in`).toEqual([]);
+    }
   });
 });

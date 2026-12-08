@@ -15,11 +15,8 @@ const steps: any[] = workflow.jobs.health.steps;
 const step = (name: string) => steps.find(entry => entry.name === name);
 
 describe('test-health.yml', () => {
-  test('runs Monday after the 06:00 UTC census, plus dispatch, on a free runner', () => {
-    expect(workflow.on.schedule).toEqual([{ cron: '0 10 * * 1' }]);
-    expect(Object.keys(workflow.on).sort()).toEqual(['schedule', 'workflow_dispatch']);
-    const census = fs.readFileSync(path.join(ROOT, '.github/workflows/evals-periodic.yml'), 'utf8').match(/cron: '(\d+) (\d+) \* \* 1'/);
-    expect(Number(census?.[2])).toBeLessThan(10);
+  test('runs on dispatch on a free runner', () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(['workflow_dispatch']);
     expect(workflow.jobs.health['runs-on']).toBe('ubuntu-24.04');
   });
 

@@ -22,16 +22,6 @@
         "qa-only-no-fix",
         "qa-quick"
       ],
-      "llmJudge": [
-        "browse/SKILL.md reference"
-      ]
-    },
-    "lib/cso/state.ts": {
-      "e2e": [
-        "cso-diff-mode",
-        "cso-full-audit",
-        "cso-infra-scope"
-      ],
       "llmJudge": []
     },
     "bin/gstack-paths": {
@@ -41,11 +31,7 @@
       "llmJudge": []
     },
     "careful/bin/hook-extract.sh": {
-      "e2e": [
-        "investigate-owned-abort",
-        "investigate-owned-completion",
-        "investigate-owned-ending-error"
-      ],
+      "e2e": [],
       "llmJudge": []
     },
     "hosts/claude/hooks/question-log-hook.ts": {
@@ -76,8 +62,7 @@
   },
   "modules": {
     "lib/state-root.ts": [
-      "browse/src/config.ts",
-      "lib/cso/state.ts"
+      "browse/src/config.ts"
     ],
     "bin/gstack-state-root.sh": [
       "bin/gstack-paths",

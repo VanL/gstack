@@ -10,7 +10,8 @@
  * not know, and the config default when gstack-config is missing beside the
  * script; and the off-only surfaces (the first-run and first-loop tips, the
  * CLAUDE.md routing offer) fire under core and not under off, by running the
- * script; fails_when=gstack-skill-start stops consulting gstack-config, the
+ * script, and the offered routing section is the core four under core and every
+ * rule under all; fails_when=gstack-skill-start stops consulting gstack-config, the
  * default moves back to true, a legacy or junk value leaks into STATUS, the
  * missing-config fallback literal drifts from lookup_default, or a tip or the
  * routing offer fires under off; why_new=proactive-config.test.ts exercises
@@ -96,24 +97,20 @@ describe('gstack-skill-start PROACTIVE status line', () => {
     }
   }, 60_000);
 
-  test('the CLAUDE.md routing offer fires under core and not under off (the routing rules are the auto-invocation off turns off)', () => {
-    const cases: Array<[string, boolean]> = [
-      ['update_check: false\n', true],
-      ['update_check: false\nproactive: off\n', false],
-      ['update_check: false\nproactive: false\n', false],
-    ];
-    for (const [config, offered] of cases) {
+  test('no proactive setting offers a CLAUDE.md routing section: the prompt-routing hook routes instead (B1e)', () => {
+    for (const config of ['update_check: false\n', 'update_check: false\nproactive: all\n', 'update_check: false\nproactive: off\n']) {
       const state = freshState(config);
       fs.writeFileSync(path.join(state, '.proactive-prompted'), '');
       try {
         const out = runStart(path.join(BIN, 'gstack-skill-start'), state);
         expect(out, config).toContain('HAS_ROUTING: no');
-        expect(out.includes('GSTACK_INSTRUCTION_BEGIN: routing-injection '), config).toBe(offered);
+        expect(out, config).not.toContain('routing-injection');
+        expect(out, config).not.toContain('## Skill routing');
       } finally {
         fs.rmSync(state, { recursive: true, force: true });
       }
     }
-  });
+  }, 60_000);
 
   test('a stored off answers the one-time proactive prompt: no prompt block, marker written; core still asks once telemetry was answered', () => {
     const cases: Array<[string, boolean]> = [

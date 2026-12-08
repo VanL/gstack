@@ -191,7 +191,8 @@ describe('workflow judge excerpts', () => {
   });
 
   test('CEO mode handoff precedes its route and spec review stays within persistence', () => {
-    const ceo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const fullCeo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const ceo = fullCeo.slice(fullCeo.lastIndexOf('## Step 0: Nuclear Scope Challenge'));
     const positions = ['### 0D.', '### 0E. Mode Selection', '**Mode handoff:**',
       'Follow the selected mode\'s route:', '### 0F.', '### 0G. Mode-Specific Analysis',
       '### 0H.', '#### Spec Review Loop', '### 0I. Temporal Interrogation']
@@ -206,7 +207,8 @@ describe('workflow judge excerpts', () => {
   });
 
   test('CEO Step 0 headings follow their sequential execution labels', () => {
-    const ceo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const fullCeo = readWorkflowExcerpt('plan-ceo-review/SKILL.md', '## Step 0: Nuclear Scope Challenge', '## Review Sections');
+    const ceo = fullCeo.slice(fullCeo.lastIndexOf('## Step 0: Nuclear Scope Challenge'));
     const labels = [...ceo.matchAll(/^### (0[A-Z](?:-[A-Za-z]+)?)\. /gm)].map(match => match[1]);
     expect(labels).toEqual(['0A', '0B', '0C', '0D', '0E', '0F', '0G', '0H', '0I']);
   });
@@ -298,7 +300,7 @@ console.log(JSON.stringify({calls, results}));
     expect(() => readWorkflowExcerpt('ship/SKILL.md', '# Ship:', '# missing')).toThrow('End marker not found');
   });
 
-  test('retro judge includes compare semantics and unambiguous report inputs', () => {
+  test('retro instructions include compare semantics and unambiguous report inputs', () => {
     const text = readWorkflowExcerpt('retro/SKILL.md', '## Instructions', '## Tone');
     expect(text).toContain('## Compare Mode');
     expectMentions(text, [['before', 'current', 'second']], 'text');
@@ -309,8 +311,6 @@ console.log(JSON.stringify({calls, results}));
     expect(text.indexOf('## Capture Learnings')).toBeGreaterThan(text.indexOf('### Step 14:'));
     expect(text).not.toContain('$(date');
     expect(text.match(/today="<today>"/g)).toHaveLength(2);
-    const judge = readFileSync(join(import.meta.dir, 'skill-llm-eval.test.ts'), 'utf8');
-    expect(judge).toMatch(/skillPath: 'retro\/SKILL.md',[\s\S]*?endMarker: '## Tone'/);
   });
 
   test('deploy gates and navigation timing formulas are executable as documented', () => {

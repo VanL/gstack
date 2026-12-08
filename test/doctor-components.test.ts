@@ -14,6 +14,7 @@ import {
 } from '../lib/doctor-components';
 import { RESULT_CODES } from '../lib/result-codes';
 import { DOCTOR_COMPONENTS_RELPATH } from '../scripts/gen-doctor-components';
+import { RETIRED_SKILLS } from '../scripts/discover-skills';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 const bash = (script: string) => spawnSync('bash', ['-c', `. "${path.join(ROOT, DOCTOR_COMPONENTS_RELPATH)}" && ${script}`], { encoding: 'utf8', timeout: 20_000 });
@@ -34,7 +35,7 @@ describe('doctor component table', () => {
   });
 
   test('every skill directory in the repo is classified, and no classified skill is missing (install profiles are the only other rows)', () => {
-    const skills = fs.readdirSync(ROOT).filter(d => fs.existsSync(path.join(ROOT, d, 'SKILL.md.tmpl'))).sort();
+    const skills = fs.readdirSync(ROOT).filter(d => fs.existsSync(path.join(ROOT, d, 'SKILL.md.tmpl')) && !RETIRED_SKILLS.includes(d)).sort();
     expect(skills.length).toBeGreaterThan(40);
     expect(Object.keys(SKILL_REQUIREMENTS).filter(s => !INSTALL_PROFILES.includes(s)).sort()).toEqual(skills);
     expect(INSTALL_PROFILES).toEqual(['review-voice']);
@@ -52,6 +53,9 @@ describe('doctor component table', () => {
       'gstack_doctor_component_kind codex-cli; echo',
       'gstack_doctor_component_title pins; echo',
       'gstack_result_anchor REVISION_UNMET; echo',
+      'gstack_result_doc REVISION_UNMET; echo',
+      'gstack_result_doc QUEUE_NOT_READY; echo',
+      'DOCS="https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md"; _dc_url() { local _doc _base; _doc=$(gstack_result_doc "$1" 2>/dev/null || echo "docs/troubleshooting.md"); _base="${DOCS%/docs/troubleshooting.md}"; printf "(%s; %s/%s#%s)" "$1" "$_base" "$_doc" "$(gstack_result_anchor "$1")"; }; _dc_url QUEUE_NOT_READY; echo',
       'gstack_doctor_skill_requires no-such-skill; echo "rc=$?"',
       'gstack_doctor_component_kind nope; echo "rc=$?"',
       'echo "$GSTACK_DOCTOR_CORE"',
@@ -64,6 +68,9 @@ describe('doctor component table', () => {
       'optional',
       'project pins',
       RESULT_CODES.REVISION_UNMET.anchor,
+      'docs/troubleshooting.md',
+      'crew/docs/troubleshooting.md',
+      '(QUEUE_NOT_READY; https://github.com/garrytan/gstack/blob/main/crew/docs/troubleshooting.md#queue-not-ready)',
       'rc=1',
       'rc=1',
       CORE_IDS.join(' '),
@@ -82,6 +89,5 @@ describe('doctor component table', () => {
     expect(SKILL_REQUIREMENTS.autoplan.optional).toContain('codex-cli');
     expect(SKILL_REQUIREMENTS.browse.requires).toContain('browser');
     expect(SKILL_REQUIREMENTS.codex.requires).toContain('codex-cli');
-    expect(SKILL_REQUIREMENTS.cso.requires).toContain('cso');
   });
 });

@@ -12,7 +12,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runGeneration } from './gen-skill-docs';
-import { ModuleError, type ModuleSelection } from './modules';
+import { DEFAULT_LOADOUT, ModuleError, type ModuleSelection } from './modules';
 import type { Host } from './resolvers/types';
 import { getHostConfig } from '../hosts/index';
 import type { Model } from './models';
@@ -39,6 +39,9 @@ export interface LoadoutLock {
   model: string | null;
   install_root: string | null;
   plan_mode: boolean;
+  /** The model a --bind-model render bakes into its start lines, and the full root it names. */
+  loadout_model: string | null;
+  full_root: string | null;
   gstack_version: string;
   excluded: string[];
   total_bytes: number;
@@ -145,13 +148,15 @@ export async function renderLoadout(request: RenderRequest): Promise<LoadoutLock
     });
     const lock: LoadoutLock = {
       schema_version: 1,
-      loadout: request.selection?.name ?? 'full',
-      spec: request.selection?.spec ?? 'full',
+      loadout: request.selection?.name ?? DEFAULT_LOADOUT,
+      spec: request.selection?.spec ?? DEFAULT_LOADOUT,
       spec_sha256: request.selection?.specSha256 ?? null,
       host: request.host,
       model: request.model ?? getHostConfig(request.host).defaultModel ?? null,
       install_root: request.installRoot ?? null,
       plan_mode: request.planMode ?? true,
+      loadout_model: request.selection?.boundModel ?? null,
+      full_root: request.selection?.fullRoot ?? null,
       gstack_version: fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf-8').trim(),
       excluded: [...(request.selection?.excluded ?? [])].sort(),
       total_bytes: files.reduce((sum, f) => sum + f.bytes, 0),

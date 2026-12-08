@@ -1,6 +1,16 @@
 # Contributing to gstack
 
-Thanks for wanting to make gstack better. Whether you're fixing a typo in a skill prompt or building an entirely new workflow, this guide will get you up and running fast.
+Thanks for wanting to make gstack better. Whether you're filing a bug report with a minimal repro, sharing a reference fix, or prototyping a new workflow locally, this guide explains how contributions work and how to get set up fast.
+
+## How contributions work
+
+**Responsiveness is open; the code supply chain is closed.**
+
+- **Issues, minimal repros, and production bug reports are the highest-leverage contributions.** We triage incoming reports quickly and fix real bugs fast.
+- **External pull requests are welcomed as high-signal bug reports, minimal repros, reference implementations, and design proposals — not guaranteed direct merges.** External branches do not run the same internal evaluation suites, long-running stability tests, or security invariants. When an external PR identifies a valid fix, we re-implement it cleanly inside our verified internal pipeline, credit you by handle (`Co-authored-by:` trailer and release notes), and close your reference PR cleanly with a link to the verified fix and release.
+- **Narrow exceptions:** direct merges happen only for explicitly trusted maintainers or small, mechanically verified typo and human-facing documentation fixes after full internal review and CI.
+
+See [Sending a report or a PR](#sending-a-report-or-a-pr) for response goals, what makes a report likely to ship, and how attribution works.
 
 ## Quick start
 
@@ -14,7 +24,7 @@ bun install                    # install dependencies
 bin/dev-setup                  # activate dev mode
 ```
 
-`./setup` on its own installs production dependencies only. `bun install` (and `bin/dev-setup`, which runs it) adds the dev toolchain the tests and evals need: the Claude Agent SDK, TypeScript and Prettier. Once they are installed, a later `./setup` runs the full install too, so they stay at `bun.lock`'s versions.
+`./setup` on its own installs production dependencies only. `bin/dev-setup` adds the dev toolchain the tests and evals need (the Claude Agent SDK, TypeScript and Prettier) and marks the clone as a contributor's with `git config gstack.contributor true`. In a marked clone a later `./setup` runs the full install too, so the toolchain stays at `bun.lock`'s versions. In an unmarked clone `./setup` moves back to production dependencies, which is how installs made before v1.91.231.0 drop the toolchain they never needed. If you ran plain `bun install` instead of `bin/dev-setup`, run `git config gstack.contributor true` once, or set `GSTACK_CONTRIBUTOR=1` for a single run.
 
 > **Full clone vs shallow.** The README's user-facing install uses `--depth 1` for speed. As a contributor, use a full clone (no `--depth` flag) — you'll need history for `git log`, `git blame`, `git bisect`, and reviewing PRs against earlier versions. If you already have a `--depth 1` clone from following the README, promote it to a full clone with `git fetch --unshallow`.
 
@@ -30,9 +40,7 @@ bun run typecheck:test   # expect "test typecheck ratchet: N known diagnostics, 
 entries in `tsconfig.json`) and must stay at zero errors. `typecheck:test` holds test code to the
 committed `scripts/typecheck-test-baseline.json`: a new or repeated diagnostic fails and names
 the file, TS code and message; fixing diagnostics also fails until you lock the smaller allowance
-in with `bun run typecheck:test --write-baseline`. Editing `lib/cso/*.ts`? Run
-`bun run format:cso` before committing; CI runs `format:cso:check`. All three run in the required
-`free-tests` check.
+in with `bun run typecheck:test --write-baseline`. Both run in the required `free-tests` check.
 
 Now edit any `SKILL.md`, invoke it in Claude Code (e.g. `/review`), and see your changes live. When you're done developing:
 
@@ -47,9 +55,15 @@ reflects on what went wrong (CLI errors, wrong approaches, project quirks) and l
 operational learnings to `~/.gstack/projects/{slug}/learnings.jsonl`. Future sessions
 surface these learnings automatically, so gstack gets smarter on your codebase over time.
 
-No setup needed. Learnings are logged automatically. View them with `/learn`.
+No setup needed. Learnings are logged automatically. View them with `/learn`. To turn
+automatic logging off, run `gstack-config set operational_learnings off` (details in
+[docs/troubleshooting.md](docs/troubleshooting.md)); explicit `/learn` entries keep working.
 
 ### The contributor workflow
+
+If you hit a bug, the fastest way to get a fix shipped is to file a focused issue with a
+minimal reproduction and your doctor output (see [Bug report](.github/ISSUE_TEMPLATE/bug_report.md)).
+If you want to prototype and test a fix locally against your own project first:
 
 1. **Use gstack normally** — operational learnings are captured automatically
 2. **Check your learnings:** `/learn` or `ls ~/.gstack/projects/*/learnings.jsonl`
@@ -64,23 +78,28 @@ No setup needed. Learnings are logged automatically. View them with `/learn`.
    links each skill's runtime assets alongside (sections/, templates, checklists — everything except
    SKILL.md, tests, build output, and `.tmpl` sources), and asks your prefix preference.
    Pass `--no-prefix` to skip the prompt and use short names.
-5. **Fix the issue** — your changes are live immediately in this project
-6. **Test by actually using gstack** — do the thing that annoyed you, verify it's fixed
-7. **Open a PR from your fork**
+5. **Prototype the fix** — your changes are live immediately in this project
+6. **Test by actually using gstack** — verify the bug reproduces before your change and works after it
+7. **Open an issue or a reference PR from your fork** with your repro steps and live evidence
 
-This is the best way to contribute: fix gstack while doing your real work, in the
-project where you actually felt the pain.
+We treat external PRs as high-signal bug reports, repros, reference implementations, and
+design proposals. Accepted fixes are re-implemented cleanly inside our verified internal
+pipeline, credited to you (`Co-authored-by:` and release notes), and linked from your
+reference PR when we close it (see [Sending a report or a PR](#sending-a-report-or-a-pr)).
 
 **What CI does on a fork PR.** GitHub never gives a fork PR this repository's
-secrets, so CI runs everything that needs none: the required `free-tests` check
-(the Linux free suite, typecheck, the macOS and Windows gates), Windows Free
-Tests, Skill Docs Freshness, Workflow Lint, Version Gate, Quality gate, the
-make-pdf gate, and any path-triggered gates your change touches. E2E Evals
-still builds the CI image from your `Dockerfile.ci` without publishing it, and
-skips its paid eval jobs, which need provider API keys. That skip is expected
-and does not block your PR. It is also not a pass: a maintainer runs the paid
-evals from a branch in this repository before merging. A first-time
-contributor's runs wait for a maintainer to approve them.
+secrets, so CI runs only checks that need none: `free-tests` (the Linux free suite,
+typecheck, and the macOS and Windows checks), Windows Smoke, Skill Docs Freshness,
+Workflow Lint, Version Gate, Quality gate, the make-pdf gate, and any path-triggered
+free checks your change touches. E2E Evals still builds the CI image from your
+`Dockerfile.ci` without publishing it, and skips its paid eval jobs, which need
+provider API keys. A first-time contributor's workflow runs wait for maintainer
+approval. Because external fork branches do not run our internal eval suites,
+long-running stability tests, or security invariants, fork PRs are not merged directly for code or skill
+changes; accepted fixes are re-implemented and verified internally with full attribution,
+and your reference PR is closed cleanly with a link to the shipped fix (narrow exceptions
+apply only to explicitly trusted maintainers or small, mechanically verified typo and
+documentation fixes).
 
 ### Session awareness
 
@@ -123,7 +142,7 @@ checklists). Alias skills (`_gstack-command`, `connect-chrome`) install as
 rewritten copies, never symlinks — editing a symlinked alias would corrupt the
 generated source. This ensures Claude discovers them as top-level skills, not nested
 under `gstack/`. Names depend on your prefix setting (`~/.gstack/config.yaml`).
-Short names (`/review`, `/ship`) are the default. Run `./setup --prefix` if you
+Short names (`/review`, `/gstack-ship`) are the default. Run `./setup --prefix` if you
 prefer namespaced names (`/gstack-review`, `/gstack-ship`).
 
 ## Day-to-day workflow
@@ -166,17 +185,16 @@ never touches a symlinked or non-gstack directory.
 
 ## Testing & evals
 
-Codex evals and the GPT benchmark adapter default to `gpt-6-astra`:
+Codex evals and the GPT benchmark adapter default to `gpt-6.2-astra`:
 explicit model > `GSTACK_CODEX_MODEL` > default. The Claude model under test
-(capture) defaults to `claude-opus-5-5` and the judge to `claude-fable-5-1`,
-resolved through `lib/eval-model.ts`. The judge stays put when the model under
-test moves, because its calibration fixtures are keyed to it:
+(capture) defaults to `claude-opus-5-5` and the judge to `claude-fable-5-2`,
+resolved through `lib/eval-model.ts`. Both are the newest model of their family
+(`lib/model-families.ts`), and the judge stays apart from the model under test:
 
 - Claude session, PTY, and Agent SDK eval runners and the Claude benchmark adapter: explicit model > `EVALS_MODEL` > `GSTACK_EVAL_MODEL_CAPTURE` > `GSTACK_EVAL_MODEL` > default.
 - Shared judge calls (including benchmark quality scoring): explicit model > `GSTACK_EVAL_MODEL_JUDGE` > `GSTACK_EVAL_MODEL` > default. `EVALS_MODEL` applies to capture runners, not judges.
 
-Warmup stays on `claude-haiku-4-5`; distill stays on
-`claude-haiku-4-5-20251001`. Explicit test and historical benchmark model
+Warmup and distill stay on `claude-haiku-5-5`. Explicit test and historical benchmark model
 selections still win. These eval defaults stay pinned independently from the
 [runtime model tiers](docs/model-policy.md); the tier freshness workflow does
 not discover or change evaluation models automatically. Paid-run costs shown below are
@@ -190,9 +208,11 @@ the new defaults.
 | Check an ordinary edit quickly | `bun run test:quick` | Free, about a minute | Bun 1.4.2 |
 | Run one free test file while repairing | `bun test <file>` | Free, seconds | Never bare `bun test` for the suite |
 | Run full free acceptance before publishing | `bun run test` | Free, a few minutes | Bun 1.4.2 |
-| Run the full free suite from a small machine | `bun run test:ubicloud` | Free suite on a billed 16-vCPU VM, about 5 minutes | `UBICLOUD_API_KEY` |
-| Clear pregate's test tier on a machine under 8 cores ([remote gate](docs/pregate.md#remote-gate)) | `gstack-pregate --stage tests --remote --spend-cap 2 --timeout 2700 --allow-repo-commands` (same command keyed or keyless) | Keyed: one billed 16-vCPU VM, about 7 minutes and $0.06 for the whole free tier, worst case $0.38; keyless: free, local parallel shards, practical for small selections only (98 files took 103 s on 4 cores) | Keyed: `UBICLOUD_API_KEY`; keyless: nothing |
-| Run the curated Windows-safe subset | `bun run test:windows` (CI: six `windows-latest` jobs) | Free | Windows, Git Bash |
+| Run the full free suite from a small machine | `bun run test:ubicloud` | Free suite on a billed 16-vCPU VM, about 5 minutes | `UBICLOUD_API_KEY`, `UBI_OWNER` |
+| Clear pregate's test tier on a machine under 8 cores from CI, the default on gstack ([CI carry](docs/pregate.md#ci-carry)) | push, `gstack-ci-carry wait --base main`, then `gstack-pregate --allow-repo-commands` (on a branch behind main, a green pull request run still counts when main changed none of your lines; when a `CARRY_DIAGNOSIS:` line says it doesn't, run `gh workflow run free-tests.yml --ref <branch>` first) | Free; reuses the green Free Tests run at your pushed tree | Pushed branch, `gh` |
+| Clear pregate's test tier on a machine under 8 cores when no CI run covers your tree ([remote gate](docs/pregate.md#remote-gate), opt-in) | `gstack-pregate --stage tests --remote --spend-cap 2 --timeout 2700 --allow-repo-commands` (same command keyed or keyless) | Keyed: one billed 16-vCPU VM, about 7 minutes and $0.06 for the whole free tier, worst case $0.38; keyless: free, local parallel shards, practical for small selections only (98 files took 103 s on 4 cores) | Keyed: `UBICLOUD_API_KEY`, `UBI_OWNER`; keyless: nothing |
+| Run the curated Windows-safe subset | `bun run test:windows` (CI: eight `windows-latest` jobs, nightly on main; PRs run the shorter `windows-smoke` check, and a PR that touches path, file-name or process code also runs its changed Windows-safe test files in `Windows Scoped Tests`) | Free | Windows, Git Bash |
+| Rerun chosen Windows-safe test files on Windows CI | `gh workflow run windows-scoped-tests.yml --ref <branch> -f files='<file> <file>'` (pick files from `bun run test:windows --list`) | Free CI runners | Pushed branch, `gh` with workflow rights |
 | Refresh the Windows duration seed | `gh workflow run windows-free-tests.yml --ref <branch> -f record_durations=true`, then commit the `free-test-durations-windows` artifact | Free CI runners | Pushed branch, `gh` with workflow rights |
 | Run a native Windows qualification campaign | `gh workflow run native-qualification.yml --ref <branch> -f mode=<mode>` ([modes](docs/TESTING_INTERNALS.md#windows-free-lane)) | Free CI runners | Pushed branch, `gh` with workflow rights |
 | Preview which paid cases my diff selects | `bun run eval:select` (PR profile; `--profile full` for the plain touchfile selection) | Free | — |
@@ -206,11 +226,12 @@ the new defaults.
 | Validate periodic cases plus the weekly gate census on a branch | `gh workflow run evals-periodic.yml --ref <branch> -f include_gate_census=true` | CI runners + API spend | Pushed branch, `gh` with workflow rights |
 | Run the opt-in ML, gitleaks and Swift checks | `gh workflow run platform-qualification.yml --ref <branch>` | Free CI runners | Pushed branch, `gh` with workflow rights |
 | Render one module loadout as an eval arm ([loadouts](docs/loadouts.md)) | `bin/gstack-modules render --host claude --modules full,-section:<skill>/<id> --out-dir <dir>` (`--loadout full` for the control) | Free, about a second per host | Bun 1.4.2 |
+| See which loadout a model gets, or publish it as Capy would ([loadouts](docs/loadouts.md#how-gstack-picks-a-loadout)) | `bin/gstack-modules resolve --model <id>`; `bin/gstack-modules install --model <id> --full-root ~/.claude/skills --store <dir>` | Free, under a second | Bun 1.4.2 |
 | Look at past local eval runs | `bun run eval:list` / `eval:compare` / `eval:summary` | Free | Local eval history |
 | See a case's pass rate across recent weekly runs | `bun run eval:pass-rates --case <case-id>` | Free | `gh` with repo read access |
 | Measure one red case alone against the ship bar (MEETS 9/10) | `bun run scripts/ship-measure.ts measure --case <case-id> --round baseline` ([bar](docs/TESTING_INTERNALS.md#ship-measure)) | API spend for 10 trials (12 for behavior); asks above $2/trial, stops at $25/case | Same as paid coverage |
 | Measure main's flakiest gate cases (the weekly sweep) | `gh workflow run eval-sweep.yml --ref main [-f k=5] [-f cap_usd=150] [-f dry_run=true]`, or locally `bun run scripts/ship-measure.ts sweep --dry-run` ([sweep](docs/TESTING_INTERNALS.md#ship-measure-sweep)) | API spend up to $150 per 7 days (`ship_measure_sweep_budget_usd`); `--dry-run` is free | `gh` with repo read access; CI dispatch needs workflow rights |
-| Replay what the paid gate costs and what each selection or train policy would have cost ([replay](docs/TESTING_INTERNALS.md#replay-gate-cost)) | `bun run scripts/gate-cost-replay.ts --runs <full-gate run ids> --since <date> --until <date>` (screening figures print as screen-provisional, heuristic until T2 lands) | Free; `gh` reads, cached in `.context/gate-cost-cache` | `gh` with repo read access |
+| Replay what the paid gate costs and what each selection or train policy would have cost ([replay](docs/TESTING_INTERNALS.md#replay-gate-cost)) | `bun run crew/scripts/gate-cost-replay.ts --runs <full-gate run ids> --since <date> --until <date>` (screening figures print as screen-provisional, heuristic until T2 lands) | Free; `gh` reads, cached in `.context/gate-cost-cache` | `gh` with repo read access |
 | See the audit success metrics and weekly health | `bun run test:health [--since-days 7] [--json] [--enforce]` | Free; 5–20 minutes of `gh` reads | `gh` with repo read access |
 
 Old command names are listed under [Retired commands](#retired-commands).
@@ -255,7 +276,7 @@ never credentials, private payloads or an entire unreviewed agent transcript.
 |------|--------------|---------------|
 | 1 — Static | `bun run test` (free) | Command validation, snapshot flags, Aside contract pins, render-wrapper option mapping, SKILL.md correctness, TODOS-format.md refs, observability unit tests |
 | 2 — E2E | The sharded paid runner (`bun run eval:bg:pr`, `eval:bg:release`) | Full skill execution via `claude -p`, PTY and Agent SDK sessions |
-| 3 — LLM eval | The same runner; `test/skill-llm-eval*.test.ts` | LLM-as-judge scoring of generated SKILL.md docs |
+| 3 — LLM judge | Inside paid cases, through `test/helpers/llm-judge.ts` | A model scores what a paid run produced |
 
 Pick commands from [Which command do I run?](#which-command-do-i-run).
 
@@ -316,9 +337,7 @@ then spend one paid run with the line's `after a repair:` command. A red census
 on `main` is reported on the weekly tracking issue; a census dispatched on a
 branch writes the same report to its run summary and `census-report` artifact.
 
-CI enables verified first-attempt reuse for 16 workflow quality judges for
-24 hours within the same PR. The cookie workflow's custom input and the other 11
-quality cases stay fresh. PR-profile E2E shards that run once (no retry, so the
+Quality judges always run fresh. PR-profile E2E shards that run once (no retry, so the
 pass is provably a first attempt) reuse a pass from the same PR when every
 consumed input is byte-identical: the test's import closure, every tracked file
 its registered cases' touchfiles and the global touchfiles match, the runner and
@@ -364,7 +383,7 @@ Historical measurements from 2026-09-21:
 | Local complete free suite | All 993 files, six workers | 4m 35s |
 | Complete Linux CI | All 993 files, 20 isolated runners | 1m 40s across test steps; 3m 7s including setup and aggregation |
 
-After the 2026-09-29 test audit ([evidence](docs/test-audit-2026-09.md)):
+After the 2026-09-29 test audit ([evidence](docs/archive/test-audit-2026-09.md)):
 
 | Run | Coverage | Elapsed |
 |---|---|---|
@@ -426,12 +445,12 @@ eval files, and misses the strict classifier. No API keys needed.
 - **Aside render wrapper** (`test/aside-render.test.ts`) — Pins the option mapping and generated script of `lib/aside-render.ts` everywhere, and drives both engines hermetically with fake `aside` / `browse` executables (probe classification, the stdout contract, loopback-server policy, failure paths, the timeout kill, engine choice and the mid-run fallback); the live render (PDF + screenshot through a real Aside) runs only where Aside is open and self-skips elsewhere. make-pdf's render gates (`make-pdf/test/e2e/*-gate.test.ts`) and `test/skill-e2e-diagram.test.ts` are engine-agnostic: they run through whichever engine resolves (`browserAvailable()` — Aside, or the browse binary `bun run build:gates` compiles, which is what Linux CI does) and skip only when neither exists.
 - **Render CLI** (`test/gstack-render-cli.test.ts`) — Pins `bin/gstack-render.ts` against a fake daemon (`GSTACK_SKIP_ASIDE=1` + `GSTACK_BROWSE_BIN`): argv guards exit 1 with the usage line, `--help` exits 0, `ENGINE=` first then `OK <path>` then fenced `EVAL` / `PAGE_ERRORS`, `--serve-root` containment, the no-browser first line, and prompt exit after a successful render. `make-pdf/test/cli-exit-codes.test.ts` and `make-pdf/test/setup-smoke.test.ts` pin the `pdf` binary's error-to-exit-code map and `$P setup`'s engine report.
 - **Generator tests** (`test/gen-skill-docs.test.ts`) — Tests the template system: verifies placeholders resolve correctly, output includes value hints for flags (e.g. `-d <N>` not just `-d`), enriched descriptions for key commands (e.g. `is` lists valid states, `press` lists key examples), and that a template's `codex_default_prompt:` frontmatter key reaches the Codex `agents/openai.yaml` `default_prompt` (a template without the key keeps `Use <name> for this task.`) while no host's SKILL.md render carries the key.
-- **Design detector, catalog, and DESIGN.md** (`test/gstack-design-detect.test.ts`, `test/design-detect-contract.test.ts`, `test/design-catalog.test.ts`, `test/design-checklist-sync.test.ts`, `test/design-md.test.ts`, `test/frontend-scope.test.ts`, `test/impeccable-fixtures.test.ts`) — Drive `bin/gstack-design-detect.ts` through the fake engine in `test/fixtures/fake-impeccable.ts` (probe order, the never-execute-a-repository-file rule, the `--changed` target allow-list, `design_detector: off`, analytics lines, output sanitizing), pin the catalog invariants and the generated `review/design-checklist.md`, round-trip the open DESIGN.md reader/writer, and check the real engine captures (`test/fixtures/impeccable-*.json`, engine 0.1.3) against the contract. `test/dom-dump-hygiene.test.ts` runs `lib/dom-dump.js` in a real Chromium page through the built browse binary; it self-skips without the binary and is opt-in outside CI (`GSTACK_DOM_DUMP_HYGIENE=1`).
+- **Design detector, catalog, and DESIGN.md** (`test/gstack-design-detect.test.ts`, `test/design-detect-contract.test.ts`, `test/design-catalog.test.ts`, `test/design-checklist-sync.test.ts`, `test/design-md.test.ts`, `test/frontend-scope.test.ts`, `test/impeccable-fixtures.test.ts`) — Drive `bin/gstack-design-detect.ts` through the fake engine in `test/fixtures/fake-impeccable.ts` (probe order, the never-execute-a-repository-file rule, the `--changed` target allow-list, `design_detector: off`, analytics lines, output sanitizing), pin the catalog invariants and the generated `review/design-checklist.md`, round-trip the open DESIGN.md reader/writer, and check the real engine captures (`test/fixtures/impeccable-*.json`, engine 0.1.3) against the contract. `test/dom-dump-hygiene.test.ts` runs `lib/dom-dump.js` in a real Chromium page directly through Playwright (bypassing the browse daemon); it runs on POSIX whenever Playwright Chromium (or `GSTACK_CHROMIUM_PATH`) is installed and self-skips on Windows or when Chromium is absent.
 - **Tier-alignment invariant** (`test/e2e-tier-alignment.test.ts`) — For every self-gated `test/skill-e2e-*.test.ts` named in a touchfiles dep list, the file's `EVALS_TIER` self-gate must match its declared tier in `E2E_TIERS`. Kills the "inert demotion" class where a test is re-tiered in `touchfiles.ts` but the file still gates on the old tier and keeps running in the wrong lane. Unmapped or mixed-tier files are reported, never silently skipped.
-- **Catalog budget** (`test/catalog-budget.test.ts`) — Caps the aggregate discovery surface: the sum of every skill's frontmatter `name` + `description` (what every host loads at discovery, every session) must stay under 1,393 token-equivalents, with a 260-byte per-skill cap. Counting goes through the shared census in `test/helpers/skill-census.ts` (physical files vs authored skills vs registry entries — three deliberately different counts). Adding a skill? The failure message carries the re-measure + ratchet protocol.
+- **Catalog budget** (`test/catalog-budget.test.ts`) — Caps the aggregate discovery surface: the sum of every skill's frontmatter `name` + `description` (what every host loads at discovery, every session) must stay under 2,176 token-equivalents, with a 260-byte per-skill cap and a 160-character cap on each description (collapsed whitespace), because Claude Code truncates longer descriptions in its skill listing. Counting goes through the shared census in `test/helpers/skill-census.ts` (physical files vs authored skills vs registry entries — three deliberately different counts). Adding a skill? The failure message carries the re-measure + ratchet protocol.
 - **Context-budget ratchet** (`test/context-budget-ratchet.test.ts`) — CI ceilings on the two token ledgers the catalog budget doesn't cover: the always-on full-frontmatter aggregate and each skill's per-invocation eager tokens (SKILL.md + forced-read references), graded against `test/fixtures/context-budget.json` via `lib/context-bill.ts`. New skills fail until they have a ceiling; ceilings for removed skills must be pruned. Legitimate growth or a landed reduction: re-run `bun test/helpers/capture-context-budget.ts` and commit the refreshed fixture in the same commit, so the change is a visible decision in the diff.
 - **Skill-to-bin drift ratchet** (`test/skill-bin-drift.test.ts`) — `scripts/skill-bin-drift.ts` statically reads every gstack bin call in skill templates, carved sections, references and the Claude-host renders (it never executes a bin) and fails with `DRIFT_UNKNOWN_BIN` or `DRIFT_UNKNOWN_FLAG` at file:line when a skill names a bin missing from `bin/` or a flag that bin's parser does not accept. Known misses live in `test/fixtures/skill-bin-drift-allowlist.json`, which only shrinks: a new finding fails, and so does an entry that no longer reproduces. Check one skill with `bun run scripts/skill-bin-drift.ts --skill <name>`; bins with permissive parsers or no usage text are reported, never failed.
-- **Dependency security regressions** (`test/dependency-security.test.ts`) — Run `bun test test/dependency-security.test.ts` to check the resolved `sharp` and `adm-zip` version floors, load Sharp, verify ordinary ZIP extraction, and reject extraction through destination-file and destination-directory symlinks. The symlink cases skip Windows. These checks complement the OSV scan; they do not change its existing exceptions.
+- **Dependency security regressions** (`test/dependency-security.test.ts`) — Run `bun test test/dependency-security.test.ts` to check the resolved `sharp`, `adm-zip`, `qs`, `@hono/node-server` and `hono` version floors, load Sharp, verify ordinary ZIP extraction, and reject extraction through destination-file and destination-directory symlinks. The symlink cases skip Windows. These checks complement the OSV scan; they do not change its existing exceptions.
 
 ### Tier 2: E2E via `claude -p`
 
@@ -550,23 +569,19 @@ Artifacts are never cleaned up — they accumulate in `~/.gstack-dev/` for post-
 
 ### Tier 3: LLM-as-judge
 
-Uses `claude-fable-5-1` by default to score generated SKILL.md docs on three dimensions.
-Override the judge model per run with `GSTACK_EVAL_MODEL_JUDGE`:
+No test asks a model to grade skill text. The judges that remain score what an
+agent produced, inside their own paid cases (for example
+`test/llm-judge-recommendation.test.ts` and the outcome judges in the QA and design
+E2E files). Facts that several skills must state the same way are checked for free
+instead, for example `test/review-bot-history-facts.test.ts`.
 
-- **Clarity** — Can an AI agent understand the instructions without ambiguity?
-- **Completeness** — Are all commands, flags, and usage patterns documented?
-- **Actionability** — Can the agent execute tasks using only the information in the doc?
-
-Each dimension is scored 1-5 by a panel of 3 samples of the same prompt, drawn
-concurrently; each dimension's panel median (at least 2 of 3 samples) must meet
-that judge's threshold (≥ 4 for most dimensions; see each case). An erroring sample fails the panel. There's also a regression test that compares generated docs against the hand-maintained baseline from `origin/main` — generated must score equal or higher.
-
-Needs `ANTHROPIC_API_KEY` in `.env`. The judge files run in every paid lane
-(`bun run eval:bg:pr` selects the ones your diff touches).
-
-- Resolves the judge model through `lib/eval-model.ts`, using the override order above
-- Tests live in `test/skill-llm-eval.test.ts`
-- Calls the Anthropic API directly (not `claude -p`), so it works from anywhere including inside Claude Code
+The judge model defaults to `claude-fable-5-2`; override it per run with
+`GSTACK_EVAL_MODEL_JUDGE` (resolved through `lib/eval-model.ts`, using the override
+order above). Each scored dimension is a panel of 3 samples of the same prompt, drawn
+concurrently; each dimension's panel median (at least 2 of 3 samples) must meet that
+case's threshold. An erroring sample fails the panel. Needs `ANTHROPIC_API_KEY`.
+`test/helpers/llm-judge.ts` calls the Anthropic API directly (not `claude -p`), so it
+works from anywhere including inside Claude Code.
 
 ### Paid-test touchfiles
 
@@ -736,11 +751,11 @@ worth the review overhead.
 
 ## Multi-host development
 
-gstack generates SKILL.md files for 10 hosts from one set of `.tmpl` templates.
+gstack generates SKILL.md files for 13 hosts from one set of `.tmpl` templates.
 Each host is a typed config in `hosts/*.ts`. The generator reads these configs
 to produce host-appropriate output (different frontmatter, paths, tool names).
 
-**Supported hosts:** Claude (primary), Codex, Factory, Kiro, OpenCode, Slate, Cursor, OpenClaw, Hermes, GBrain.
+**Supported hosts:** Claude (primary), Codex, Factory, Kiro, OpenCode, Slate, Cursor, OpenClaw, Hermes, GBrain, Copilot, Antigravity, Gemini CLI.
 
 ### Generating for all hosts
 
@@ -749,7 +764,7 @@ to produce host-appropriate output (different frontmatter, paths, tool names).
 bun run gen:skill-docs                    # Claude (default)
 bun run gen:skill-docs --host codex       # Codex
 bun run gen:skill-docs --host opencode    # OpenCode
-bun run gen:skill-docs --host all         # All 10 hosts
+bun run gen:skill-docs --host all         # All 13 hosts
 
 # Or use build, which does all hosts + compiles binaries
 bun run build
@@ -811,6 +826,7 @@ Write or change skill prose with `/write-skill` (edit ladder, levels, `gstack-sk
 3. The dynamic template discovery picks it up for every host render and for `gstack/llms.txt`. Two things it does not fill in: a row in `SKILL_REQUIREMENTS` in `lib/doctor-components.ts` (the doctor's `--for <skill>` table; `test/doctor-components.test.ts` fails on a skill directory without one, and the same gen run rerenders `bin/gstack-doctor-components.sh`), and the catalog rows readers find the skill through (README.md, AGENTS.md, `docs/skills.md`, `docs/PROJECT_STRUCTURE.md`, the root `SKILL.md.tmpl` router)
 4. Budget it: run `bun test/helpers/capture-context-budget.ts` and commit the refreshed `test/fixtures/context-budget.json` — the context-budget ratchet fails any skill without a ceiling; the catalog budget (`test/catalog-budget.test.ts`) fails until its cap is ratcheted by the protocol in its failure message, and the number is quoted in CLAUDE.md, this file and `docs/CONTRIBUTOR_REFERENCE.md`
 5. Commit `{skill}/SKILL.md` (and the generated `{skill}/sections/preamble.md` when the template's `preamble-tier` is 2 or higher), external host output is generated at setup time and gitignored
+6. Give it a row in the evidence ledger, `docs/inventory/evidence.json` ([ETHOS.md: 9. Earn Its Place](ETHOS.md#9-earn-its-place)): evidence that it helps on frontier models (`sources`, `models`, `prompt: preset`, `scope`, `masked: true`, and `caveats` for any limits on the result), or `status: untested` with its `reason`, a concrete `plan` (a `test/fixtures/skill-evals/<skill>/tasks.json` or an /eval-plan preregistration), an `owner` and a `measure_by` date. `test/inventory.test.ts` fails on a skill without a valid row; `bin/gstack-inventory --check` names the problem (including drift in `docs/inventory.md` or `docs/skills.md`), and `bin/gstack-inventory` refreshes the dated snapshot in `docs/inventory.md` and the `Evidence` column in `docs/skills.md`
 
 ## Conductor workspaces
 
@@ -831,8 +847,8 @@ When Conductor creates a new workspace, `bin/dev-setup` runs automatically. It d
 
 ## Things to know
 
-- **SKILL.md files are generated.** Edit the `.tmpl` template, not the `.md`. Run `bun run gen:skill-docs` to regenerate. The same run generates `review/design-checklist.md` from `lib/design-catalog.ts` and `lib/dom-dump.js` from `lib/dom-dump-script.ts`: edit those sources, never the generated files (`test/design-checklist-sync.test.ts` fails on drift). Tier 2+ skills also get a generated `sections/preamble.md`, the shared preamble rendered by `scripts/resolvers/preamble-hoist.ts`: change the preamble resolvers, never that file.
-- **TODOS.md is the unified backlog.** Organized by skill/component with P0-P4 priorities. `/ship` auto-detects completed items. All planning/review/retro skills read it for context.
+- **SKILL.md files are generated.** Edit the `.tmpl` template, not the `.md`. Run `bun run gen:skill-docs` to regenerate. The same run generates `review/design-checklist.md` from `lib/design-catalog.ts`, `lib/dom-dump.js` from `lib/dom-dump-script.ts` and `docs/context-bill.md` (rendered by `lib/context-bill.ts` from the skill tree and `docs/context-bill-measured.json`): edit those sources, never the generated files (`test/design-checklist-sync.test.ts` and `test/context-bill-doc.test.ts` fail on drift). Tier 2+ skills also get a generated `sections/preamble.md`, the shared preamble rendered by `scripts/resolvers/preamble-hoist.ts`: change the preamble resolvers, never that file.
+- **TODOS.md is the unified backlog.** Organized by skill/component with P0-P4 priorities. `/gstack-ship` auto-detects completed items. All planning/review/retro skills read it for context.
 - **Browse, make-pdf, design, and `lib/` source changes need a rebuild.** If you touch `browse/src/*.ts`, `make-pdf/src/*.ts`, `design/src/*.ts`, or anything under `lib/` (the canonical `claude-bin.ts`, `error-handling.ts`, and `aside-render.ts` the binaries embed, plus `design-catalog.ts`, whose `MOCKUP_NEVER_NAMES` the design binary's mockup prompt embeds; `browse/src` re-exports the first three), run `bun run build`. `./setup` makes the same call on its own: it rebuilds when any of the three binaries is missing or when those sources, `package.json`, or `bun.lock` are newer than the browse binary (`test/setup-needs-build.test.ts` pins the decision).
 - **Dev mode shadows your global install.** Project-local skills take priority over `~/.claude/skills/gstack`. `bin/dev-teardown` restores the global one.
 - **Conductor workspaces are independent.** Each workspace is its own git worktree. `bin/dev-setup` runs automatically via `conductor.json`.
@@ -840,7 +856,7 @@ When Conductor creates a new workspace, `bin/dev-setup` runs automatically. It d
 - **`.claude/skills/` is gitignored.** The symlinks never get committed.
 - **Never write raw `ln -snf` in `setup`.** Every link site in `setup` MUST route through the `_link_or_copy SRC DST` helper near the `IS_WINDOWS` detection. The helper preserves `ln -snf` on Unix and switches to `cp -R` / `cp -f` on Windows without Developer Mode, where plain `ln -snf` produces frozen file copies that don't refresh on `git pull`. `test/setup-windows-fallback.test.ts` enforces this with a static invariant — a single raw `ln` call outside the helper body fails CI.
 - **Synchronous subagent dispatches must state the flag.** Claude Code runs Agent-tool subagents in the background by default (since v2.1.198), so any template step that dispatches a subagent and consumes its output must carry `run_in_background: false`. Use the `{{FOREGROUND_DISPATCH_NOTE}}` placeholder (`scripts/resolvers/constants.ts`) instead of hand-writing the guidance, and add the generated carrier file to `GENERATED_WITH_GUIDANCE` in `test/run-in-background-guidance.test.ts` in the same commit — its structural scanner fails CI on any generated dispatch imperative that lacks the flag.
-- **Never delete or link over a skill entry `setup` cannot prove is gstack's.** Every destructive site in `setup` (the linker, the alias installer, both prefix-flip cleanups) and in `bin/gstack-relink` goes through the ownership helpers (`_claude_entry_is_ours` / `_claude_entry_owned_strongly` in `setup`, `_entry_is_ours` / `_entry_owned_strongly` in relink). The retired-skill prune (`_prune_stale_generated`) applies the same strong/weak split through its own gate: a real host directory is a candidate only when its SKILL.md carries the generated banner (`_owned_for_windows_refresh`), a host symlink is removed only when it resolves into gstack (`_gstack_target_is_ours`), a bannered real directory is cleaned through `_cleanup_weak_dir`, and a symlink inside the render tree is never followed. A symlink into gstack or the `.gstack-owned` marker proves the whole directory; a byte-identical or generated-banner SKILL.md proves only that file, and a differing one is moved to `~/.gstack/backups/skills/<ts>/` first. `test/setup-link-ownership.test.ts`, `test/setup-cleanup-orphans.test.ts`, `test/setup-prune-stale-generated.test.ts`, and `test/relink.test.ts` pin it. The rule is duplicated in the two scripts until the shared helper filed in TODOS.md lands: change both. The host-render prune (`gstack_prune_host_renders` in `bin/gstack-host-renders.sh`, #1694) applies the same split to the render dirs of hosts a checkout does not serve: a link into the checkout goes, a file proven generated moves to `~/.gstack/backups/host-renders/<ts>-<id>/`, anything else stays, and only emptied directories are removed (`test/host-renders-prune.test.ts`).
+- **Never delete or link over a skill entry `setup` cannot prove is gstack's.** Every destructive site in `setup` (the linker, the alias installer, both prefix-flip cleanups) and in `bin/gstack-relink` goes through the ownership helpers (`_claude_entry_is_ours` / `_claude_entry_owned_strongly` in `setup`, `_entry_is_ours` / `_entry_owned_strongly` in relink). The retired-skill prune (`_prune_stale_generated`) applies the same strong/weak split through its own gate: a real host directory is a candidate only when its SKILL.md carries the generated banner (`_owned_for_windows_refresh`), a host symlink is removed only when it resolves into gstack (`_gstack_target_is_ours`), a bannered real directory is cleaned through `_cleanup_weak_dir`, a real directory with neither a SKILL.md nor the marker (one an earlier upgrade stranded) loses only gstack's links, and a symlink inside the render tree is never followed. These cleanups also look one level into a real subdirectory such as `sections/` for gstack's links and byte-identical copies, and remove only a subdirectory they emptied (`test/retired-skill-sections-cleanup.test.ts`). A symlink into gstack or the `.gstack-owned` marker proves the whole directory; a byte-identical or generated-banner SKILL.md proves only that file, and a differing one is moved to `~/.gstack/backups/skills/<ts>/` first. `test/setup-link-ownership.test.ts`, `test/setup-cleanup-orphans.test.ts`, `test/setup-prune-stale-generated.test.ts`, and `test/relink.test.ts` pin it. The rule is duplicated in the two scripts until the shared helper filed in TODOS.md lands: change both. The host-render prune (`gstack_prune_host_renders` in `bin/gstack-host-renders.sh`, #1694) applies the same split to the render dirs of hosts a checkout does not serve: a link into the checkout goes, a file proven generated moves to `~/.gstack/backups/host-renders/<ts>-<id>/`, anything else stays, and only emptied directories are removed (`test/host-renders-prune.test.ts`).
 - **`./setup` never fails on Chromium.** The Playwright bootstrap (section `# 2` of `setup`) is best-effort and bounded: every failure becomes a reason code (`skipped`, `chromium-install`, `chromium-install-timeout`, `chromium-install-locked`, `windows-no-node`, `windows-node-modules`, `post-install-launch`) printed in the final summary alongside the browser-dependent skills, and skill registration always runs. `GSTACK_PLAYWRIGHT_INSTALL_TIMEOUT=<seconds>` (default 600) bounds the download; `GSTACK_SKIP_PLAYWRIGHT=1` skips it, the right knob for a no-browser box or a setup-only test loop. `GSTACK_SKIP_ASIDE=1` makes the browser summary (like the skills' probe and the renderer) treat Aside as absent, so the summary never promises a fallback the bootstrap did not deliver (`test/setup-browser-hint.test.ts`). Anything you add after the bootstrap must stay independent of the browser. `test/setup-playwright-best-effort.test.ts` pins the block.
 
 ## Testing your changes in a real project
@@ -891,7 +907,7 @@ to `gstack/...`, so they'll resolve to the global install automatically.
 If you installed gstack with one prefix setting and want to switch:
 
 ```bash
-cd .claude/skills/gstack && ./setup --no-prefix   # switch to /qa, /ship
+cd .claude/skills/gstack && ./setup --no-prefix   # switch to /qa, /gstack-ship
 cd .claude/skills/gstack && ./setup --prefix       # switch to /gstack-qa, /gstack-ship
 ```
 
@@ -917,67 +933,120 @@ This affects all projects. To revert: `git checkout main && git pull && bun run 
 An issue is open, parked or closed, and closed means fixed, duplicate or won't
 fix, each with its reason in the closing comment. An issue we intend to fix
 later stays open under the `parked` label with one comment saying where it is
-tracked (a TODOS.md theme or a tracking issue) and what fixes it. The full rule,
+tracked (a TODOS.md theme or a tracking issue) and what fixes it. An agent
+triaging for the maintainer posts these comments under its bot identity
+(`capy-ai[bot]` on Capy), never the maintainer's own account. On Capy, comment only through
+`tools.pr.comment`, never `gh pr comment`, `gh issue comment` or `gh api`, because
+`gh` runs as the maintainer. The full rule,
 including the labels and the close reasons, is in [docs/triage.md](docs/triage.md).
 
-## Community PR triage (wave process)
+## Sending a report or a PR
 
-When community PRs accumulate, batch them into themed waves:
+**Responsiveness is open; the code supply chain is closed.** Issues, minimal repros,
+and production bug reports are the highest-leverage way to contribute to gstack. We
+triage reports quickly and ship verified fixes internally.
 
-1. **Categorize** — group by theme (security, features, infra, docs)
-2. **Deduplicate** — if two PRs fix the same thing, pick the one that
-   changes fewer lines. Close the other with a note pointing to the winner.
-3. **Collector branch** — create `pr-wave-N`, merge clean PRs, resolve
-   conflicts for dirty ones, verify with `bun run test && bun run build`
-4. **Close with context** — every closed PR gets a comment explaining
-   why and what (if anything) supersedes it. Contributors did real work;
-   respect that with clear communication.
-5. **Ship as one PR** — single PR to main with all attributions preserved
-   in merge commits. Include a summary table of what merged and what closed.
+gstack is maintained day to day by AI agents working for Garry Tan. They triage issues
+and PRs, re-implement accepted fixes cleanly on current main inside our verified
+internal pipeline (full tests, eval suites, long-running stability tests, security
+invariants, and release gates), and credit the contributor by handle (`Co-authored-by:` trailer, PR link,
+and release notes). That's why nearly every commit on main reads as Garry's, and why
+a taken external PR usually shows "Closed" rather than "Merged".
 
-See [PR #205](../../pull/205) (v0.8.3) for the first wave as an example.
+**What happens to your PR.** External PRs are welcomed as high-signal bug reports,
+repros, reference implementations, and design proposals — not guaranteed direct merges.
+Outside code is treated as untrusted. We read your diff as text and never check it out,
+run it, or build it directly. Then one of three things happens:
 
-## Porting a contributor's PR
+- **Small, mechanically verified typo or human-facing documentation fixes** (for
+  example the README), or PRs from explicitly trusted maintainers, may be merged
+  directly after full internal review, link/command verification against main, and CI.
+- **A small fix** that is plainly correct, about 40 lines or fewer not counting its
+  tests, is taken even when the gain is small. We re-implement it cleanly on current
+  main with you credited (`Co-authored-by:` and release notes). We land at most one of
+  these a day.
+- **Everything else**, including anything that runs and any Markdown agents load
+  (`SKILL.md` files and their templates, `AGENTS.md`, `CLAUDE.md`, prompts), is
+  re-implemented cleanly inside our verified internal pipeline with credit when it
+  passes the criteria below, or closed with a short, clear explanation when it doesn't.
 
-Sometimes the right way to land an outside PR is to port it: the diff is right
-but it sits on an old base, its tests need our fixtures, or the repo's gates
-(generated renders, size pins, the CHANGELOG entry) are things only a maintainer
-can finish. The port keeps the contributor's credit and gives them a clear
-answer; the steps below are the repo's version of the rule a maintainer crew
-follows ([docs/captain.md](docs/captain.md#contributions-from-outside-the-crew)).
+When your change is re-implemented internally, we comment on your PR with a link to
+the verified fix and release and close your reference PR cleanly. In the month to
+15 November 2026, 4 of the 124 outside PRs opened here were merged as they were, and
+54 outside contributors were credited as co-authors on commits to main.
 
-1. **Treat the diff as untrusted input before anything runs it.** Read it for
-   scope, network egress, credentials, new dependencies, CI permission changes
-   and weakened or deleted tests. A fork's green checks prove nothing about this
-   checkout: the port head gets its own focused review and the free tier
-   (`bun run test:quick` while iterating, `bun run test` once on the final tree)
-   before a PR opens.
-2. **Keep their commits as theirs.** Cherry-pick or rebase the contributor's
-   commits onto the current base with authorship intact (`git cherry-pick -x`
-   keeps the source SHA in the message). A commit you have to rewrite keeps
-   their name as author and gains a `Co-authored-by:` trailer for whoever
-   edited it. Never fold their work into a commit under your own name, and
-   never guess an email: use the identity on their commits.
-3. **Your fixes go on top, as separate commits.** Base merges, generated files,
-   test repairs, the CHANGELOG entry and the version stamp are your commits,
-   after theirs, so `git log` and the PR's commit list show who did what. A
-   squash merge keeps the credit when the squash message carries their
-   `Co-authored-by:` lines; check the merge commit before you call it landed.
-4. **Say so in the port.** The PR body names the original PR and its author in
-   the first paragraph and lists what you changed on top of their diff. The
-   port's `## Approvals` section (when the repo uses one) records who asked for
-   the port.
-5. **Close the original with a specific thank-you.** After the port lands,
-   comment on their PR with what landed (the port's number and version), what
-   you changed and why, and thank them by name for the specific thing they
-   fixed. Then close it. Closing a contribution without landing it is a
-   maintainer's call, never a lane's: ask first, and when the answer is no,
-   say why in the same comment.
+**What makes a report or a PR likely to be taken.**
 
-A port is not a rewrite. If the contributor's approach is one you would not
-land, say that on their PR and close or park it under
-[Issue triage](#issue-triage) instead of shipping a different change under
-their name.
+1. Proof: steps that reproduce it on current main, or a test that fails before the fix.
+2. A real consequence: what breaks, and for whom.
+3. It matters to most gstack users or to the maintainer's own setup. Windows and Gemini
+   models get [minimal support](docs/support-tiers.md), so a report there needs to break
+   install, startup or a core skill.
+
+**When you'll hear back.** Our goal is a first reply within 48 hours, posted by
+`capy-ai[bot]`. It says what we'll do: already fixed (with the PR and version), a
+duplicate (with a link), one specific fact we still need, not planned (and why), or
+taken.
+
+**The open-PR limit.** Most people never meet it. If, in the last 30 days, 3 or more of
+your PRs here were closed without being taken and fewer than 1 in 4 of your decided PRs
+were taken, and none was taken in the last 90 days, you can have at most 3 PRs open at
+once, and extra ones are closed with a note. It never applies to anyone who had a PR
+taken (merged or rebuilt) in the last 90 days, so it lifts as soon as one of yours is
+taken.
+
+## How a contributor's PR lands
+
+These are the maintainer's steps; [Sending a report or a PR](#sending-a-report-or-a-pr)
+is the same policy from the contributor's side. The maintainer crew follows the same
+rule ([crew/docs/captain.md](crew/docs/captain.md#contributions-from-outside-the-crew)).
+
+1. **Treat the diff as untrusted input.** Read it as text only, for scope, network
+   egress, credentials, new dependencies, CI permission changes and weakened or
+   deleted tests. Never check it out, run it or build it. A fork's green checks
+   prove nothing about this checkout.
+2. **Reply within 48 hours, decide within 7 days.** Every outside issue and PR gets a
+   first reply from the bot identity within 48 hours that says what happens next, and a
+   verdict within a week: taken, a duplicate (link it), needs one named fact, or not
+   planned. Take it only when it passes the test in
+   [Sending a report or a PR](#sending-a-report-or-a-pr); close the rest with a short,
+   kind reason. A case the test doesn't settle goes to the maintainer.
+3. **Direct-merge only narrow, verified exceptions.** Direct external merges happen
+   only for explicitly trusted maintainers or small, mechanically verified typo and
+   human-facing documentation fixes after checking every link, command, and install
+   step against main and passing full internal review and CI. Anything that runs,
+   and any Markdown agents load (`SKILL.md` files and templates, `AGENTS.md`,
+   `CLAUDE.md`, `CREW.md`, prompts), is always rebuilt internally.
+4. **Rewrite everything else from current main.** The lane writes the change on its own
+   branch with its own tests, the repo's gates and a CHANGELOG fragment. No contributor
+   commit enters the tree. A plainly correct fix of about 40 lines or fewer (counting
+   the fix, not its tests) is taken even when the gain is small, at most one such PR a
+   day. Every accepted fix driven by an external PR gets a `Co-authored-by:`
+   trailer for its contributor. Fetch their PR head as a ref without checking it out
+   (`git fetch origin +pull/<n>/head:refs/contrib/<n>`; the `+` lets a re-fetch
+   follow a force-push), then run
+   `crew/bin/gstack-coauthor-trailers origin/main..refs/contrib/<n>` to list the
+   authors of their commits; its default range holds only your own commits and finds
+   no co-author. A fork's commits can name anyone, so keep only the contributor(s)
+   behind the PR and drop unrelated commit authors with `--exclude <email>` when you
+   rerun it with `--message <msgfile>`. Never guess an email. Use the identity on
+   their commits.
+5. **Credit them in the fix.** The PR body names the original PR and its author in
+   the first paragraph and says what differs from their diff. The CHANGELOG fragment
+   thanks them by handle.
+6. **Close the original with a specific thank-you.** After the fix lands, comment on
+   their PR with what landed (the PR number and version), what changed from their
+   diff and why, and thank them by name for the specific thing they found. Then close
+   it. An agent posts that comment under its bot identity, never the maintainer's own
+   account.
+7. **Apply the open-PR limit only to chronic authors.** An author is capped at 3 open
+   PRs only when, in the last 30 days, 3 or more of their PRs closed untaken and fewer
+   than 1 in 4 of their decided PRs were taken, and none of their PRs was taken in the
+   last 90 days. Taken means merged, or rebuilt by the crew. Close the extra PRs with a
+   note that names the limit and says it lifts once one of their PRs is taken.
+
+If we won't fix what the PR reports, say why on the PR and close or park it under
+[Issue triage](#issue-triage).
 
 ## Upgrade migrations
 
@@ -1031,10 +1100,18 @@ executable and parse without syntax errors.
 
 ## Shipping your changes
 
+Write the pull request title as what changed for someone using gstack, in everyday words, for example
+"Stop gstack from hitting GitHub's rate limit while it waits on PRs". Skip `type(scope):` prefixes, and if
+you reference an issue, put it at the end in parentheses. The "Plain title" check on every pull request
+names any word it refuses; editing the title reruns it. The full rule is in
+[docs/ship-policy.md](docs/ship-policy.md#plain-titles).
+
 When you're happy with your skill edits:
 
 ```bash
-/ship
+/gstack-ship
 ```
 
-This runs tests, reviews the diff, triages Greptile comments (with 2-tier escalation), manages TODOS.md, bumps the version, and opens a PR. See `ship/SKILL.md` for the full workflow.
+This runs tests, reviews the diff, triages the comments of every review bot you configured (Greptile's with 2-tier escalation), manages TODOS.md, bumps the version, and opens a PR. See `ship/SKILL.md` for the full workflow.
+
+A maintainer then merges the PR with `gstack-ship-queue land`. To merge the same way in your own repository, even with one maintainer, see [Merge with land](docs/ship-policy.md#land-normal).

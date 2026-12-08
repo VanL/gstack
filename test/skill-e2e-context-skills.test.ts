@@ -62,7 +62,7 @@ function setupWorkdir(suffix: string): { workDir: string; gstackHome: string; sl
   const binDir = path.join(workDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   for (const script of [
-    'gstack-timeline-log', 'gstack-timeline-read', 'gstack-slug', 'gstack-state-root.sh', 'gstack-remote-identity.sh',
+    'gstack-timeline-log', 'gstack-timeline-read', 'gstack-slug', 'gstack-context-checkpoint', 'gstack-state-root.sh', 'gstack-remote-identity.sh',
     'gstack-learnings-log', 'gstack-learnings-search',
     'gstack-update-check', 'gstack-config', 'gstack-repo-mode', 'gstack-paths',
   ]) {
@@ -72,8 +72,11 @@ function setupWorkdir(suffix: string): { workDir: string; gstackHome: string; sl
       fs.chmodSync(path.join(binDir, script), 0o755);
     }
   }
+  // gstack-timeline-log and gstack-learnings-log import ../lib/redact-engine.ts
+  // from beside bin/. A copy, not a symlink: the agent runs inside workDir.
+  fs.cpSync(path.join(ROOT, 'lib'), path.join(workDir, 'lib'), { recursive: true });
 
-  // Routing CLAUDE.md: the ## Skill routing section gstack ships.
+  // Routing CLAUDE.md: the ## Skill routing section gstack offered, which older projects still carry.
   fs.writeFileSync(path.join(workDir, 'CLAUDE.md'), `# Project Instructions
 
 ${readShippedSkillRouting().section}

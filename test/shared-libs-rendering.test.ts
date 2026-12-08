@@ -119,7 +119,8 @@ describe('shared-code skill distribution', () => {
   test('the bounded plan fixture includes the generated decision prerequisites before Code Quality', () => {
     const entrypoint = readSkillEffective(join(output, 'plan-eng-review/SKILL.md'));
     const review = readFileSync(join(output, 'plan-eng-review/sections/review-sections.md'), 'utf8');
-    const excerpt = sharedLibsPlanExcerpt(entrypoint, review);
+    const preambleRef = readFileSync(join(output, 'references/preamble-full.md'), 'utf8');
+    const excerpt = sharedLibsPlanExcerpt(entrypoint, review, preambleRef);
     const headings = ['## AskUserQuestion Format', '## My engineering preferences',
       '## Review record and write policy', '**Plan-review evidence:**',
       '## Confidence Calibration', '## Decision procedure',
@@ -143,18 +144,19 @@ describe('shared-code skill distribution', () => {
 
     // Exact source slices preserve the complete native brief and decision loop.
     for (const [source, start, end] of [
-      [entrypoint, '## AskUserQuestion Format', '## Artifacts Sync'],
+      [preambleRef, '## AskUserQuestion Format', '## Artifacts Sync'],
       [review, '## Review record and write policy', '## Prior Learnings'],
       [review, '## Decision procedure', '## Scope Challenge'],
       [review, '### 2. Code quality review', '### 3. Test review'],
     ]) expect(excerpt).toContain(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))));
 
-    for (const [source, marker] of [[entrypoint, '## AskUserQuestion Format'],
+    for (const [source, marker] of [[preambleRef, '## AskUserQuestion Format'],
       [review, '## Review record and write policy'], [review, '## Decision procedure'],
       [review, '## Scope Challenge']] as const) {
       const damaged = source.replace(marker, '## Missing prerequisite');
-      expect(() => sharedLibsPlanExcerpt(source === entrypoint ? damaged : entrypoint,
-        source === review ? damaged : review)).toThrow(/marker not found/);
+      expect(() => sharedLibsPlanExcerpt(entrypoint,
+        source === review ? damaged : review,
+        source === preambleRef ? damaged : preambleRef)).toThrow(/marker not found/);
     }
   });
 
@@ -167,10 +169,11 @@ describe('shared-code skill distribution', () => {
     }
   });
 
-  test('standalone catalog entry adds exactly the approved 82 bytes', () => {
+  // 82 approved bytes, plus 36 for the when-to-use clause every Claude catalog entry gained in GST-2774 and the YAML quotes it needs.
+  test('standalone catalog entry adds exactly the approved 118 bytes', () => {
     const skill = readFileSync(join(output, 'deslop-shared-libs/SKILL.md'), 'utf8');
     const description = skill.match(/^description: (.+)$/m)?.[1];
-    expect(description).toBe('Find worthwhile shared-code extractions in recent work. (gstack)');
-    expect(Buffer.byteLength('deslop-shared-libs') + Buffer.byteLength(description!)).toBe(82);
+    expect(description).toBe('"Find worthwhile shared-code extractions in recent work. Use for: find code worth sharing. (gstack)"');
+    expect(Buffer.byteLength('deslop-shared-libs') + Buffer.byteLength(description!)).toBe(118);
   });
 });

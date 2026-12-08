@@ -37,19 +37,40 @@ afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
 describe('generator artifact and dry-run contract', () => {
   test('all host artifacts validate, with canonical links and host exclusions', () => {
     expect([...new Set(generated.artifacts.filter(a => a.host).map(a => a.host))].sort()).toEqual([...ALL_HOST_NAMES].sort());
-    expect([...new Set(generated.artifacts.map(a => a.kind))].sort()).toEqual(['asset', 'digest', 'doctor-components', 'index', 'metadata', 'openclaw', 'preamble', 'section', 'skill']);
+    expect([...new Set(generated.artifacts.map(a => a.kind))].sort()).toEqual(['asset', 'context-bill', 'digest', 'doctor-components', 'index', 'metadata', 'openclaw', 'preamble', 'section', 'skill']);
     expect(generated.artifacts.some(a => a.relativePath === 'claude-code/SKILL.md')).toBe(false);
     expect(generated.artifacts.some(a => a.relativePath === '.agents/skills/gstack-claude-code/SKILL.md')).toBe(true);
     expect(generated.artifacts.some(a => a.relativePath === '.agents/skills/gstack-codex/SKILL.md')).toBe(false);
     expect(fs.readFileSync(path.join(render, 'ship/SKILL.md'), 'utf-8')).toContain('~/.claude/skills/gstack/ship/sections/');
     expect(generated.artifacts.flatMap(a => validateGeneratedArtifact(render, a))).toEqual([]);
     expect(generated.artifacts.filter(a => a.kind === 'asset').sort((a, b) => a.relativePath.localeCompare(b.relativePath))).toEqual([
-      { relativePath: 'review/design-checklist.md', kind: 'asset', host: 'claude' },
-      { relativePath: 'lib/dom-dump.js', kind: 'asset', host: 'claude' },
-      { relativePath: 'autoplan/DRIVER.md', kind: 'asset', host: 'claude' },
+      { relativePath: 'review/design-checklist.md', kind: 'asset' as const, host: 'claude' as const },
+      { relativePath: 'lib/dom-dump.js', kind: 'asset' as const, host: 'claude' as const },
+      { relativePath: 'autoplan/DRIVER.md', kind: 'asset' as const, host: 'claude' as const },
+      { relativePath: 'ship/DRIVER.md', kind: 'asset' as const, host: 'claude' as const },
+      { relativePath: 'references/preamble-full.md', kind: 'asset' as const, host: 'claude' as const },
+      ...ALL_HOST_NAMES.filter(host => host !== 'claude').map(host => ({
+        relativePath: `${getHostConfig(host).hostSubdir}/skills/gstack/references/preamble-full.md`,
+        kind: 'asset' as const, host,
+      })),
+      { relativePath: 'packs/opt-in-manifest.json', kind: 'asset' as const, host: 'claude' as const },
       ...ALL_HOST_NAMES.filter(host => includesSkill(getHostConfig(host), 'qa')).map(host => ({
         relativePath: host === 'claude' ? 'qa/templates/functional-report-template.md'
           : `${getHostConfig(host).hostSubdir}/skills/gstack-qa/templates/functional-report-template.md`,
+        kind: 'asset' as const, host,
+      })),
+      ...ALL_HOST_NAMES.filter(host => host !== 'claude' && includesSkill(getHostConfig(host), 'qa')).map(host => ({
+        relativePath: `${getHostConfig(host).hostSubdir}/skills/gstack-qa/references/worst-case-values.md`,
+        kind: 'asset' as const, host,
+      })),
+      ...ALL_HOST_NAMES.filter(host => host !== 'claude' && includesSkill(getHostConfig(host), 'review')).flatMap(host =>
+        ['blocker-gate.md', 'secondary-flows.md', 'specialist-dispatch.md'].map(file => ({
+          relativePath: `${getHostConfig(host).hostSubdir}/skills/gstack-review/references/${file}`,
+          kind: 'asset' as const, host,
+        })),
+      ),
+      ...ALL_HOST_NAMES.filter(host => host !== 'claude' && includesSkill(getHostConfig(host), 'design-shotgun')).map(host => ({
+        relativePath: `${getHostConfig(host).hostSubdir}/skills/gstack-design-shotgun/assets/variant-switcher.js`,
         kind: 'asset' as const, host,
       })),
     ].sort((a, b) => a.relativePath.localeCompare(b.relativePath)));
@@ -66,7 +87,7 @@ describe('generator artifact and dry-run contract', () => {
     const skills = generated.artifacts.filter(a => a.kind === 'skill' && pointerId.test(fs.readFileSync(path.join(render, a.relativePath), 'utf-8')));
     expect(skills.length).toBeGreaterThan(40 * ALL_HOST_NAMES.length);
     expect(preambles.map(a => `${a.host}:${path.dirname(path.dirname(a.relativePath))}`).sort())
-      .toEqual(skills.map(a => `${a.host}:${path.dirname(a.relativePath)}`).sort());
+      .toEqual([...new Set(skills.map(a => `${a.host}:${path.dirname(a.relativePath)}`))].sort());
     for (const host of ALL_HOST_NAMES) {
       const bodies = new Set(preambles.filter(a => a.host === host).map(a => fs.readFileSync(path.join(render, a.relativePath), 'utf-8')));
       expect(bodies.size, host).toBe(1);

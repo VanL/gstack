@@ -30,6 +30,11 @@ describe('token-registry', () => {
       expect(() => createToken({ clientId: '  root  ' })).toThrow(ReservedClientIdError);
     });
 
+    it('createToken rejects the session: prefix agent sessions own tabs under', () => {
+      expect(() => createToken({ clientId: 'session:agent-1234' })).toThrow(ReservedClientIdError);
+      expect(() => createToken({ clientId: 'Session:x' })).toThrow(ReservedClientIdError);
+    });
+
     it('createToken rejects empty / whitespace clientId', () => {
       expect(() => createToken({ clientId: '' })).toThrow(ReservedClientIdError);
       expect(() => createToken({ clientId: '   ' })).toThrow(ReservedClientIdError);
@@ -565,8 +570,8 @@ describe('token-registry', () => {
     });
   });
 
-  // ─── CSO Fix #4: Input validation ──────────────────────────────
-  describe('Input validation (CSO finding #4)', () => {
+  // ─── Security audit fix #4: Input validation ──────────────────────────────
+  describe('Input validation (security audit finding #4)', () => {
     it('rejects invalid scope values', () => {
       expect(() => createToken({
         clientId: 'test-invalid-scope',

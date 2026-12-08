@@ -10,6 +10,7 @@ import {
   cleanupXvfb,
   pickFreeDisplay,
   isDisplayFree,
+  xvfbInstallHint,
 } from '../src/xvfb';
 
 const HAS_XVFB = (() => {
@@ -52,6 +53,15 @@ describe('shouldSpawnXvfb', () => {
   test('spawns on Linux + headed + no DISPLAY/WAYLAND_DISPLAY', () => {
     const d = shouldSpawnXvfb({ BROWSE_HEADED: '1' }, 'linux');
     expect(d.spawn).toBe(true);
+  });
+});
+
+describe('xvfbInstallHint', () => {
+  test('includes Debian/Ubuntu, RHEL/CentOS, and SLES/openSUSE commands', () => {
+    const hint = xvfbInstallHint();
+    expect(hint).toContain('apt-get install xvfb (Debian/Ubuntu)');
+    expect(hint).toContain('yum install xorg-x11-server-Xvfb (RHEL/CentOS)');
+    expect(hint).toContain('zypper install xorg-x11-server-Xvfb (SLES/openSUSE)');
   });
 });
 
@@ -256,6 +266,7 @@ describe.skipIf(process.platform !== 'linux')('display allocation failure contro
       `], { env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, stdout: 'pipe', stderr: 'pipe', timeout: 10000 });
       expect(child.exitCode).toBe(0);
       expect(child.stdout.toString()).toContain('exited during startup (code 42)');
+      expect(child.stdout.toString()).toContain('zypper install xorg-x11-server-Xvfb');
       expect(isDisplayFree(display!)).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -373,6 +384,7 @@ describe.skipIf(process.platform !== 'linux')('daemon-owned display lifecycle', 
       fs.writeFileSync(preload, `
         import * as fs from 'node:fs';
         import { BrowserManager } from ${JSON.stringify(path.resolve(import.meta.dir, '../src/browser-manager.ts'))};
+        import { atomicWriteSync } from ${JSON.stringify(path.resolve(import.meta.dir, '../../lib/fs-atomic.ts'))};
         const getPage = BrowserManager.prototype.getPage;
         const wrapped = new WeakSet();
         let rejectWelcome;
@@ -383,7 +395,7 @@ describe.skipIf(process.platform !== 'linux')('daemon-owned display lifecycle', 
             const goto = page.goto.bind(page);
             page.goto = async (url, options) => {
               if (new URL(url).pathname === '/welcome') {
-                fs.writeFileSync(${JSON.stringify(entered)}, JSON.stringify(this.getXvfbHandle()));
+                atomicWriteSync(${JSON.stringify(entered)}, JSON.stringify(this.getXvfbHandle()));
                 if (${JSON.stringify(mode)} === 'shutdown') {
                   return new Promise((resolve, reject) => {
                     rejectWelcome = () => reject(new Error('Welcome interrupted during shutdown'));
@@ -470,7 +482,10 @@ describe.skipIf(process.platform !== 'linux')('daemon-owned display lifecycle', 
           if (!response.ok) throw new Error(`${name}: ${response.status}: ${await response.text()}`);
           return response.text();
         };
-        if (mode === 'welcome') expect(await command('url')).toContain('/welcome');
+        if (mode === 'welcome') {
+          const url = await command('url');
+          expect(url, `daemon log tail: ${fs.readFileSync(path.join(root, 'daemon.log'), 'utf8').slice(-800)}`).toContain('/welcome');
+        }
         if (mode === 'welcome failure') {
           expect(fs.readFileSync(path.join(root, 'daemon.log'), 'utf8')).toContain('Welcome test navigation failure');
           expect(await command('url')).toContain('about:blank');

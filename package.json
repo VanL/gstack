@@ -1,6 +1,6 @@
 {
   "name": "gstack",
-  "version": "1.91.317",
+  "version": "1.109.1",
   "description": "Garry's Stack — Claude Code skills + fast headless browser. One repo, one install, entire AI engineering workflow.",
   "license": "MIT",
   "type": "module",
@@ -10,14 +10,8 @@
   },
   "scripts": {
     "build": "bash scripts/build.sh",
-    "build:cso": "bash scripts/build-cso.sh",
-    "format:cso": "prettier --write 'lib/cso/*.ts'",
-    "format:cso:check": "prettier --check 'lib/cso/*.ts'",
     "typecheck": "tsc -p tsconfig.json",
     "typecheck:test": "bun run scripts/typecheck-test.ts",
-    "test:cso:docker": "bun test --max-concurrency 1 test/cso-docker-integration.test.ts test/cso-node-lifecycle-integration.test.ts test/cso-stack-cold-integration.test.ts",
-    "test:cso:macos": "bun test test/cso-macos-launcher.test.ts test/cso-registry-socket.test.ts",
-    "test:cso:windows": "bun test test/cso-windows-launcher.test.ts",
     "vendor:xterm": "mkdir -p extension/lib && cp node_modules/xterm/lib/xterm.js extension/lib/xterm.js && cp node_modules/xterm/css/xterm.css extension/lib/xterm.css && cp node_modules/xterm-addon-fit/lib/xterm-addon-fit.js extension/lib/xterm-addon-fit.js",
     "dev:make-pdf": "bun run make-pdf/src/cli.ts",
     "dev:design": "bun run design/src/cli.ts",
@@ -63,23 +57,23 @@
     "slop": "npx slop-scan scan . 2>/dev/null || echo 'slop-scan not available (install with: npm i -g slop-scan)'",
     "slop:diff": "bun run scripts/slop-diff.ts",
     "test:quick": "bun run scripts/test-free-shards.ts --quick",
-    "test:pr": "EVALS_JOBS=${EVALS_JOBS:-2} bun run scripts/test-paid-shards.ts --tier gate --profile pr",
+    "test:pr": "EVALS_JOBS=${EVALS_JOBS:-2} EVALS_SCREEN_POLICY=${EVALS_SCREEN_POLICY:-narrow} bun run scripts/test-paid-shards.ts --tier gate --profile pr",
     "test:release": "EVALS_ALL=1 EVALS_FRESH=1 EVALS_CACHE_PURPOSE=release bun run scripts/test-paid-shards.ts --tier gate --profile full && EVALS_ALL=1 EVALS_FRESH=1 EVALS_CACHE_PURPOSE=release bun run scripts/test-paid-shards.ts --tier periodic --profile full",
     "eval:bg:pr": "bun run scripts/eval-bg.ts pr",
     "eval:bg:release": "bun run scripts/eval-bg.ts release"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.78.0",
-    "@huggingface/transformers": "^4.3.1",
-    "@ngrok/ngrok": "^1.7.0",
-    "cross-spawn": "^7.0.6",
+    "@huggingface/transformers": "^4.3.2",
+    "@ngrok/ngrok": "^1.8.1",
+    "cross-spawn": "7.1.2",
     "diff": "^9.0.0",
     "html-to-docx": "1.8.0",
     "html-to-vdom": "0.7.0",
-    "marked": "^18.1.1",
-    "playwright": "^1.62.1",
+    "marked": "^18.3.0",
+    "playwright": "^1.65.0",
     "sharp": "^0.35.4",
-    "socks": "^2.8.10",
+    "socks": "^2.8.11",
     "xterm": "^5.3.0",
     "xterm-addon-fit": "^0.8.0"
   },
@@ -98,21 +92,23 @@
   ],
   "devDependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.2.141",
-    "@types/bun": "1.4.3",
-    "prettier": "3.9.10",
+    "@types/bun": "1.4.5",
     "typescript": "7.0.2"
   },
   "overrides": {
+    "@hono/node-server": "2.1.6",
     "@modelcontextprotocol/sdk": "1.32.0",
     "adm-zip": "^0.6.1",
+    "cross-spawn": "7.1.2",
     "fast-uri": "3.1.9",
-    "hono": "4.13.13",
+    "hono": "4.13.16",
     "image-size": "2.0.4",
     "ip-address": "10.7.4",
     "proxy-addr": "2.0.8",
+    "qs": "6.16.2",
     "sharp": "0.35.5"
   },
   "patchedDependencies": {
-    "playwright-core@1.62.1": "patches/playwright-core@1.62.1.patch"
+    "playwright-core@1.65.0": "patches/playwright-core@1.65.0.patch"
   }
 }

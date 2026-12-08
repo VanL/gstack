@@ -2,7 +2,7 @@
  * Carry-forward (GSTA-155, lib/autoplan-carry.ts): a later gate revision that asks nothing new is answered with the
  * owner's recorded words from the revision before it, and recorded as a carry; every other case prints why not and
  * stays at the gate. A "do it" also covers new auto items that change no scope, cost or direction. A capped,
- * unreviewed delta gets one reviewer on the delta first (CARRY_CHECK, gstack-autoplan check): High or above means no
+ * unreviewed delta the owner did not take as a recommendation gets one reviewer on the delta first (CARRY_CHECK, gstack-autoplan check): High or above means no
  * carry. Runs on the simulated Capy host.
  */
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
@@ -25,13 +25,14 @@ const AGREE = {
   native: [{ id: 'F1', severity: 'High', title: 'Ship the backoff behind a flag first', user_challenge: true, changes: 'scope', fix: 'gate the change behind RETRY_BACKOFF=1' }],
   outside: [{ id: 'O1', severity: 'High', title: 'Ship the backoff behind a flag first', user_challenge: true, changes: 'scope', fix: 'gate the change behind RETRY_BACKOFF=1' }],
 };
+const ONE_VOICE = { native: AGREE.native, outside: [] };
 const V2 = SMALL_PLAN.replace('cap 30 s', 'cap 30 s, behind RETRY_BACKOFF=1');
 const gateOf = (out: string) => JSON.parse(fs.readFileSync(path.join(out, 'gate.json'), 'utf8'));
 const decisions = (out: string) => readJsonl(path.join(out, 'decisions.jsonl'));
 const journal = (out: string) => readJsonl(path.join(out, 'attempts.jsonl'));
 
 /** Gate 1 with one recommended plan change (uc1b), answered with the owner's words, then revised to take it. */
-function answeredAndRevised(args: string[] = [], words = 'Garry: Do it', ceo: { native?: unknown[]; outside?: unknown[] } = AGREE) {
+function answeredAndRevised(args: string[] = [], words = 'Garry: Do it', ceo: { native?: unknown[]; outside?: unknown[] } = AGREE, answerArgs: string[] = []) {
   const dir = path.join(r.host.base, `carry${++n}`);
   const plan = writePlan(dir);
   const out = path.join(dir, 'run');
@@ -39,7 +40,7 @@ function answeredAndRevised(args: string[] = [], words = 'Garry: Do it', ceo: { 
   phaseVia(r, out, 'ceo', ceo);
   expect(phaseVia(r, out, 'eng', NONE).outside.stdout).toContain('status=gate_pending');
   const run = readRunJson(out).run;
-  const ans = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', 'rec', '--rec-hash', recHashOf(out), '--by', 'agent:gstack-minder', '--owner-reply', words]);
+  const ans = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', 'rec', '--rec-hash', recHashOf(out), '--by', 'agent:gstack-minder', '--owner-reply', words, ...answerArgs]);
   expect(ans.status, ans.stderr).toBe(0);
   expect(ans.stdout).toMatch(/^APPLY: /m);
   const v2 = path.join(dir, 'plan-v2.md');
@@ -49,6 +50,130 @@ function answeredAndRevised(args: string[] = [], words = 'Garry: Do it', ceo: { 
   return { dir, out, run, v2, rev };
 }
 const recHashOf = (out: string) => recHash(gateOf(out));
+
+/**
+ * Gate 1 answered item by item in the owner's words, taking a change the gate did not recommend (d1b), then revised to take
+ * it. At the round cap that is an unreviewed change the owner did not take as a recommendation, so it keeps its gate item
+ * and the delta check (a revise that only takes recommendations he approved needs neither, GST-3753).
+ */
+function overriddenAndRevised(args: string[] = []) {
+  const dir = path.join(r.host.base, `carry${++n}`);
+  const out = path.join(dir, 'run');
+  expect(r.ap(['next', '--out', out, '--plan', writePlan(dir), '--no-ui', ...args]).status).toBe(0);
+  phaseVia(r, out, 'ceo', ONE_VOICE);
+  expect(phaseVia(r, out, 'eng', NONE).outside.stdout).toContain('status=gate_pending');
+  const ans = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', 'd1b p1b', '--by', 'agent:gstack-minder', '--owner-reply', 'd1b p1b']);
+  expect(ans.status, ans.stderr).toBe(0);
+  expect(ans.stdout).toMatch(/^APPLY: /m);
+  const v2 = path.join(dir, 'plan-v2.md');
+  fs.writeFileSync(v2, V2);
+  const rev = r.ap(['revise', '--out', out, '--plan', v2, '--incorporates', 'd1']);
+  expect(rev.status, rev.stderr).toBe(0);
+  return { dir, out, v2, rev };
+}
+
+describe('whose words answered the gate (GEVA-2, P7)', () => {
+  test("an agent's own words are recorded as its own, never as the owner's, never carried, and imported under the agent", () => {
+    const dir = path.join(r.host.base, `carry${++n}`);
+    const s = { out: path.join(dir, 'run') };
+    expect(r.ap(['next', '--out', s.out, '--plan', writePlan(dir), '--no-ui']).status).toBe(0);
+    phaseVia(r, s.out, 'ceo', ONE_VOICE);
+    phaseVia(r, s.out, 'eng', NONE);
+    const ans = r.ap(['answer', '--out', s.out, '--gate-rev', '1', '--reply', 'd1b p1b', '--by', 'agent:gstack-minder', '--owner-reply', 'Accepted on the standing approval', '--words-by', 'agent:gstack-minder']);
+    expect(ans.status, ans.stderr).toBe(0);
+    expect(ans.stdout).toMatch(/^APPLY: /m);
+    fs.writeFileSync(path.join(dir, 'plan-v2.md'), V2);
+    expect(r.ap(['revise', '--out', s.out, '--plan', path.join(dir, 'plan-v2.md'), '--incorporates', 'd1']).status).toBe(0);
+    const p1 = decisions(s.out).find(d => d.gate_rev === 1 && d.label === 'P1');
+    expect(p1).toMatchObject({ answer_words: 'Accepted on the standing approval', words_by: 'agent:gstack-minder' });
+    expect(p1.owner_reply).toBeUndefined();
+    phaseVia(r, s.out, 'ceo', NONE);
+    const eng = phaseVia(r, s.out, 'eng', NONE).outside;
+    expect(eng.stdout).toMatch(/^CARRY: no \(gate_rev 1 was answered in agent:gstack-minder's own words, not the owner's\)$/m);
+    expect(eng.stdout).toContain('status=gate_pending');
+    const rows = importAutoplan(s.out, 'feature/x', 'Garry');
+    if ('code' in rows) throw new Error(rows.message);
+    expect(rows[0]).toMatchObject({ by: "agent:gstack-minder, its own decision (not the owner's words)", words: 'Accepted on the standing approval' });
+    expect(r.ap(['export', '--out', s.out]).status).toBe(0);
+    expect(r.validate(s.out).status).toBe(0);
+  });
+
+  test('a later answer from someone else replaces the earlier answer\'s authorship and words; nothing stale survives', () => {
+    const dir = path.join(r.host.base, `carry${++n}`);
+    const out = path.join(dir, 'run');
+    expect(r.ap(['next', '--out', out, '--plan', writePlan(dir), '--no-ui']).status).toBe(0);
+    phaseVia(r, out, 'ceo', NONE);
+    phaseVia(r, out, 'eng', NONE);
+    const first = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', 'p1c', '--by', 'agent:gstack-minder', '--words-by', 'agent:gstack-minder', '--owner-reply', 'p1c']);
+    expect(first.status, first.stderr).toBe(0);
+    const second = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', 'p1a', '--by', 'human']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).toMatch(/^APPROVED: gate_rev=1/m);
+    const p1 = decisions(out).find(d => d.gate_rev === 1 && d.label === 'P1');
+    expect(p1).toMatchObject({ chosen: 'a', answered_by: 'human' });
+    for (const stale of ['words_by', 'answer_words', 'answer_words_parsed', 'owner_reply', 'owner_reply_parsed']) expect(p1[stale]).toBeUndefined();
+    const rows = importAutoplan(out, 'feature/x', 'Garry');
+    if ('code' in rows) throw new Error(rows.message);
+    expect(rows[0]!.by).not.toContain('agent:gstack-minder');
+  });
+
+  test('--words-by names the owner or the answering agent; anything else is refused', () => {
+    const dir = path.join(r.host.base, `carry${++n}`);
+    const out = path.join(dir, 'run');
+    expect(r.ap(['next', '--out', out, '--plan', writePlan(dir), '--no-ui']).status).toBe(0);
+    phaseVia(r, out, 'ceo', AGREE);
+    phaseVia(r, out, 'eng', NONE);
+    const base = ['answer', '--out', out, '--gate-rev', '1', '--reply', 'rec', '--rec-hash', recHashOf(out), '--owner-reply', 'ok'];
+    for (const bad of [['--by', 'agent:gstack-minder', '--words-by', 'agent:someone-else'], ['--by', 'human', '--words-by', 'agent:gstack-minder'], ['--by', 'agent:gstack-minder', '--words-by', 'Garry']]) {
+      const res = r.ap([...base, ...bad]);
+      expect(res.status, res.stdout).not.toBe(0);
+      expect(res.stderr).toContain('--words-by must be owner or the answering agent');
+    }
+    expect(decisions(out).every(d => d.status === 'pending')).toBe(true);
+  });
+});
+
+describe('a user challenge is settled only in the owner\'s words', () => {
+  const challenged = () => {
+    const dir = path.join(r.host.base, `carry${++n}`);
+    const out = path.join(dir, 'run');
+    expect(r.ap(['next', '--out', out, '--plan', writePlan(dir), '--no-ui']).status).toBe(0);
+    phaseVia(r, out, 'ceo', AGREE);
+    phaseVia(r, out, 'eng', NONE);
+    expect(gateOf(out).items.find((i: any) => i.id === 'uc1')).toMatchObject({ kind: 'approval', item_class: 'challenge2' });
+    return out;
+  };
+  const agent = ['--by', 'agent:gstack-minder', '--words-by', 'agent:gstack-minder', '--owner-reply', 'Accepted on the standing approval'];
+
+  test('agent words that would settle uc1 are refused, naming the item and the owner words it needs; the gate stays open', () => {
+    const out = challenged();
+    const before = fs.readFileSync(path.join(out, 'decisions.jsonl'), 'utf8');
+    for (const reply of ['rec', 'as-is', 'uc1b p1b', 'uc1a']) {
+      const res = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', reply, '--rec-hash', recHashOf(out), ...agent]);
+      expect(res.status, `${reply}: ${res.stdout}`).toBe(3);
+      expect(res.stderr).toMatch(/uc1 is a user challenge only the owner can settle.*agent:gstack-minder's own words.*--owner-reply.*\(OWNER_REPLY_REQUIRED\)/);
+    }
+    expect(fs.readFileSync(path.join(out, 'decisions.jsonl'), 'utf8')).toBe(before);
+    expect(readRunJson(out).status).toBe('gate_pending');
+  });
+
+  test("the owner's words settle the same item", () => {
+    const out = challenged();
+    const res = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', 'rec', '--rec-hash', recHashOf(out), '--by', 'agent:gstack-minder', '--owner-reply', 'Garry: Do it']);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toMatch(/^APPLY: .*uc1/m);
+    expect(decisions(out).find(d => d.label === 'UC1')).toMatchObject({ chosen: 'b', status: 'approved', owner_reply: 'Garry: Do it' });
+  });
+
+  test('agent words still answer the items an agent may decide, leaving uc1 to the owner', () => {
+    const out = challenged();
+    const d1 = gateOf(out).items.find((i: any) => i.id === 'd1');
+    const res = r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', d1 ? 'd1a p1a' : 'p1a', ...agent]);
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toMatch(/^GATE_PENDING: uc1 unanswered/m);
+    expect(decisions(out).find(d => d.label === 'UC1')).toMatchObject({ status: 'pending' });
+  });
+});
 
 describe('carry-forward', () => {
   test('a second gate with nothing new carries the owner\'s words: CARRIED, APPROVED, the record names its source', () => {
@@ -86,13 +211,40 @@ describe('carry-forward', () => {
     expect(o.stdout).toContain('status=gate_pending');
   });
 
-  test('an edit to the plan file after the revise (an ELI5-only line) refuses the carry', () => {
+  test('an edit to the plan file after the revise (an ELI5-only line) carries as a no-stop re-gate (K1) and is recorded', () => {
     const edited = answeredAndRevised();
-    fs.appendFileSync(edited.v2, '\nAn ELI5 sentence added after the revise.\n');
+    fs.appendFileSync(edited.v2, '\n## ELI5\n\nAn ELI5 sentence added after the revise.\n');
     phaseVia(r, edited.out, 'ceo', NONE);
     const e = phaseVia(r, edited.out, 'eng', NONE).outside;
-    expect(e.stdout).toMatch(/^CARRY: no \(the plan file plan-v2\.md changed after the owner's answer or the revise that took it\)$/m);
+    expect(e.stdout).toMatch(/^CARRIED: gate_rev=2 <- gate_rev=1 .*reason=no-stop autoplan-regate: the plan file plan-v2\.md changed after the owner's answer or the revise that took it, adding only ELI5 lines \(the reviewed plan is exported\)$/m);
+    expect(e.stdout).toMatch(/^NO_STOP: autoplan-regate recorded /m);
+    expect(JSON.parse(fs.readFileSync(path.join(edited.out, 'no-stop.json'), 'utf8'))).toEqual([{ class: 'autoplan-regate', reason: expect.stringContaining('adding only ELI5 lines'), evidence: `autoplan:${edited.run}@gate_rev=2` }]);
+    expect(e.stdout).toMatch(/^APPROVED: gate_rev=2/m);
+  });
+
+  test('an edit after the revise that moves a cap still goes to the owner', () => {
+    const edited = answeredAndRevised();
+    fs.writeFileSync(edited.v2, V2.replace('cap 30 s', 'cap 90 s'));
+    phaseVia(r, edited.out, 'ceo', NONE);
+    const e = phaseVia(r, edited.out, 'eng', NONE).outside;
+    expect(e.stdout).toMatch(/^CARRY: no \(the plan file plan-v2\.md changed after the owner's answer or the revise that took it; it removes or rewrites a line: /m);
+    expect(fs.existsSync(path.join(edited.out, 'no-stop.json'))).toBe(false);
     expect(readRunJson(edited.out).status).toBe('gate_pending');
+  });
+
+  test('an edit to the reviewed plan itself is never a no-stop, whether or not the plan file also changed', () => {
+    const drift = answeredAndRevised();
+    const active = path.join(drift.out, 'plan-active.md');
+    fs.writeFileSync(active, fs.readFileSync(active, 'utf8').replace('cap 30 s', 'cap 300 s'));
+    phaseVia(r, drift.out, 'ceo', NONE);
+    expect(phaseVia(r, drift.out, 'eng', NONE).outside.stdout).toMatch(/^CARRY: no \(the reviewed plan differs from the plan file\)$/m);
+    const both = answeredAndRevised();
+    const active2 = path.join(both.out, 'plan-active.md');
+    fs.writeFileSync(active2, fs.readFileSync(active2, 'utf8').replace('cap 30 s', 'cap 300 s'));
+    fs.appendFileSync(both.v2, '\nAn ELI5 sentence added after the revise.\n');
+    phaseVia(r, both.out, 'ceo', NONE);
+    expect(phaseVia(r, both.out, 'eng', NONE).outside.stdout).toMatch(/^CARRY: no \(the reviewed plan differs from the plan file\)$/m);
+    expect(fs.existsSync(path.join(both.out, 'no-stop.json'))).toBe(false);
   });
 
   test('a new scope challenge or an urgent finding refuses the carry', () => {
@@ -112,31 +264,48 @@ describe('carry-forward', () => {
     const doIt = answeredAndRevised();
     phaseVia(r, doIt.out, 'ceo', NONE);
     const d = phaseVia(r, doIt.out, 'eng', PKG).outside;
-    expect(d.stdout).toMatch(/^CARRIED: gate_rev=2 <- gate_rev=1 .*reason="do it" covers \w+; plan unchanged/m);
+    expect(d.stdout).toMatch(/^CARRIED: gate_rev=2 <- gate_rev=1 .*reason="do it" covers [\w,]+; plan unchanged/m);
+    expect(d.stdout).toMatch(/^CARRIED_UNDER_DO_IT: \w+ Confirm the plan's direction is yours: .* -> yes, the plan as written is what I asked for/m);
     expect(d.stdout).toMatch(/^CARRIED_UNDER_DO_IT: \w+ Split the backoff into its own PR .*\(the owner has not seen this item\)$/m);
     expect(decisions(doIt.out).find(x => x.gate_rev === 2 && /Split the backoff/.test(x.title))).toMatchObject({ carried_under: 'do it' });
     const loaded = loadBriefInputs(doIt.out);
     if ('error' in loaded) throw new Error(String(loaded.error));
-    expect(renderCaptainBrief(loaded.inputs, { outDir: doIt.out }).text).toContain('Taken under "do it" without being shown to the owner: Split the backoff into its own PR.');
+    expect(renderCaptainBrief(loaded.inputs, { outDir: doIt.out }).text).toContain('Taken under "do it" without being shown to the owner: Split the backoff into its own PR;');
     const rec = answeredAndRevised([], 'rec');
     phaseVia(r, rec.out, 'ceo', NONE);
     expect(phaseVia(r, rec.out, 'eng', PKG).outside.stdout).toMatch(/^CARRY: no \(new item \w+: Split the backoff/m);
   });
 
-test('an earlier answer in item tokens, or one that left an item unanswered, is not carried', () => {
+  /** Gate 1 answered item by item (every item's recommendation as tokens) by the owner, then revised to take uc1. */
+  function tokensAndRevised() {
     const dir = path.join(r.host.base, `carry${++n}`);
     const out = path.join(dir, 'run');
     expect(r.ap(['next', '--out', out, '--plan', writePlan(dir), '--no-ui']).status).toBe(0);
     phaseVia(r, out, 'ceo', AGREE);
     phaseVia(r, out, 'eng', NONE);
-    const g = gateOf(out);
-    const tokens = g.items.map((i: any) => `${i.id}${i.recommended}`).join(' ');
+    const tokens = gateOf(out).items.map((i: any) => `${i.id}${i.recommended}`).join(' ');
     expect(r.ap(['answer', '--out', out, '--gate-rev', '1', '--reply', tokens, '--by', 'human']).status).toBe(0);
     const v2 = path.join(dir, 'plan-v2.md');
     fs.writeFileSync(v2, V2);
     expect(r.ap(['revise', '--out', out, '--plan', v2, '--incorporates', 'uc1']).status).toBe(0);
     phaseVia(r, out, 'ceo', NONE);
-    expect(phaseVia(r, out, 'eng', NONE).outside.stdout).toMatch(/^CARRY: no \(gate_rev 1 was answered with item tokens, not rec or "do it"\)$/m);
+    return { out, tokens, p1: decisions(out).find(x => x.gate_rev === 1 && x.label === 'P1') };
+  }
+
+  test('an item-token answer carries when the later gate asks nothing new: the owner\'s p1 choice and verbatim tokens are the basis', () => {
+    const s = tokensAndRevised();
+    const eng = phaseVia(r, s.out, 'eng', NONE).outside;
+    expect(eng.status, eng.stderr).toBe(0);
+    expect(eng.stdout).toContain(`CARRIED: gate_rev=2 <- gate_rev=1 words=${JSON.stringify(s.tokens)} by=human reason=no new choice; plan unchanged since the accepted changes`);
+    expect(eng.stdout).toMatch(/^APPROVED: gate_rev=2/m);
+    expect(decisions(s.out).find(x => x.gate_rev === 2 && x.label === 'P1')).toMatchObject({ chosen: s.p1.chosen, carried_gate_from: s.p1.id });
+  });
+
+  test('an item-token answer is not carried past a new item', () => {
+    const s = tokensAndRevised();
+    const PKG = { native: [{ id: 'F7', severity: 'Medium', title: 'Split the backoff into its own PR', user_challenge: true, changes: 'packaging', fix: 'own PR' }], outside: [] };
+    expect(phaseVia(r, s.out, 'eng', PKG).outside.stdout).toMatch(/^CARRY: no \(new item \w+: Split the backoff/m);
+    expect(readRunJson(s.out).status).toBe('gate_pending');
   });
 
   test('an answer that left an approval item pending is not carried', () => {
@@ -160,13 +329,18 @@ test('an earlier answer in item tokens, or one that left an item unanswered, is 
     for (const w of ['Do it', 'do it.', 'Garry: Do it', 'Garry Tan: do it!']) expect(isDoIt(w)).toBe(true);
     for (const w of ['rec', 'accept all', 'Captain: Do it', 'GStack Captain: do it', 'p3b: do it', "Captain: rec, Highs as build tasks under Garry's 'Do it'", 'Do it and also improve it']) expect(isDoIt(w)).toBe(false);
   });
+
+  test('isDoIt reads a do it pasted after the ask\'s choice id, so carry-forward keeps working', () => {
+    for (const w of ['ui-craft-7f2a: do it', 'UI-Craft-7F2A: Do it.']) expect(isDoIt(w)).toBe(true);
+    for (const w of ['ui-craft-7f2a: A1', 'ui-craft-7f2a: do it and also improve it', 'ui-craft-7f2a: Captain: do it']) expect(isDoIt(w)).toBe(false);
+  });
 });
 
 describe('the delta check before a carry', () => {
   function capped() {
-    const s = answeredAndRevised(['--max-rounds', '1']);
+    const s = overriddenAndRevised(['--max-rounds', '1']);
     expect(s.rev.stdout).toMatch(/^CAPPED: ceo used round 1 of 1/m);
-    expect(s.rev.stdout).toMatch(/^CARRY_CHECK: attempt=\S+-c2 items=uc\d+,uc\d+ prompt=\S+ result=\S+ model_family=not anthropic estimate=5\.00 cap=5\.00$/m);
+    expect(s.rev.stdout).toMatch(/^CARRY_CHECK: attempt=\S+-c2 items=uc\d+ prompt=\S+ result=\S+ model_family=not anthropic estimate=5\.00 cap=5\.00$/m);
     expect(s.rev.stdout).toMatch(/^GATE: gate_rev=2 /m);
     const run = readRunJson(s.out);
     expect(run.status).toBe('gate_pending');
@@ -187,10 +361,10 @@ describe('the delta check before a carry', () => {
     const ok = r.ap(['check', '--out', s.out, '--attempt', s.check.attempt, '--result', s.check.result, '--model', 'openai/gpt-6.1-sol']);
     expect(ok.status, ok.stderr).toBe(0);
     expect(ok.stdout).toMatch(/^CARRY_CHECK: passed attempt=\S+ model=openai\/gpt-6\.1-sol findings=1 highest=Low$/m);
-    expect(ok.stdout).toMatch(/^CARRIED: gate_rev=2 <- gate_rev=1 .*reason=delta check passed on uc\d+,uc\d+; plan unchanged/m);
+    expect(ok.stdout).toMatch(/^CARRIED: gate_rev=2 <- gate_rev=1 .*reason=delta check passed on uc\d+; plan unchanged/m);
     expect(ok.stdout).toContain('status=complete');
     expect(gateOf(s.out).carry_check).toMatchObject({ verdict: 'passed', model: 'openai/gpt-6.1-sol', max_severity: 'Low', findings: 1 });
-    expect(decisions(s.out).filter(x => x.gate_rev === 2 && x.carry_check).length).toBe(2);
+    expect(decisions(s.out).filter(x => x.gate_rev === 2 && x.carry_check).length).toBe(1);
     expect(fs.readFileSync(path.join(s.out, 'decisions.tsv'), 'utf8')).toContain('delta check before carrying gate_rev 2');
     expect(r.ap(['export', '--out', s.out]).status).toBe(0);
     expect(r.validate(s.out).status).toBe(0);
@@ -219,7 +393,7 @@ describe('the delta check before a carry', () => {
   // fails_when=the cap comparison or the attempt guard is dropped or inverted; why_new=tests above run at the default cap
   // with the right attempt only; seam=none; no_claim=real reviewer dispatch (simulated Capy host)
   test('a check over --carry-check-cap refuses the carry; a wrong --attempt is refused', () => {
-    const over = answeredAndRevised(['--max-rounds', '1', '--carry-check-cap', '1']);
+    const over = overriddenAndRevised(['--max-rounds', '1', '--carry-check-cap', '1']);
     expect(over.rev.stdout).toMatch(/^CARRY: no \(delta check estimate 5\.00 is over the per-gate cap 1\.00 \(--carry-check-cap\)\)$/m);
     expect(over.rev.stdout).not.toMatch(/^CARRY_CHECK:/m);
     expect(readRunJson(over.out).status).toBe('gate_pending');

@@ -11,8 +11,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  BENCHMARKS, DEFAULTS, classifyGate, collectScorecard, fixtureSource, flakeRecords, fmtHours, gateOutcome, passCount, percentile, readComments, renderCsv,
-  renderMarkdown, scorecardRows, verdictCost, type FixtureFile, type ScorecardOptions,
+  BENCHMARKS, DEFAULT_PLUMBING_PATHS, DEFAULTS, NEUTRAL_PLUMBING_PATHS, bisectCost, classifyGate, collectScorecard, fixtureSource, flakeRecords, fmtHours, gateOutcome, inWindow, parsePlumbingPaths, passCount, percentile, readComments, receiptRounds, renderCsv,
+  renderMarkdown, scorecardRows, searchRange, verdictCost, type FixtureFile, type ScorecardOptions,
 } from '../lib/factory-scorecard';
 
 const ROOT = path.resolve(import.meta.dir, '..');
@@ -59,13 +59,54 @@ describe('factory-scorecard: recorded window', () => {
     expect(values.merged).toBe('3 (crew 2, outside 1)');
     expect(values.lead_time).toBe('median 8.0h, p90 5.0d');
     expect(values.ready_to_merge).toBe('median 1.0h, p90 2.0h (2 of 3 PRs with a READY comment)');
-    expect(values.review_passes).toBe('median 2, p90 3 (2 of 3 PRs report a pass count; 1 at the cap of 3)');
+    expect(values.review_passes).toBe('median 2, p90 3 (2 of 3 PRs report a pass count; 2 at the cap of 2)');
     expect(values.gates).toBe('2 / 1 / 1; known cost $43.00 on 2 of 4 runs');
     expect(values.cost_per_merge).toBe('$14.33 (2 runs without a known cost)');
     expect(values.red_train).toBe('50% (1 red of 2 trains; 0 red backstop, 0 red screens)');
     expect(values.flaky).toBe('2 paid case(s) passed on their one rerun (rerun spend $1.10); 2 free-suite retries in 1 of 3 runs');
     expect(values.issues).toBe('5 / 7');
     expect(values.releases).toBe('1 (v1.0.0)');
+  });
+
+  test('red-train rate counts each train branch once, red when any of its non-cancelled runs was red (#4767)', () => {
+    // Value: protects=a train's bisect and rebuild runs, which reuse its train/<nonce> branch, count as one train, a red gate stays red after a green rebuild, and a branch with only cancelled runs is left out; fails_when=scorecardRows divides red runs by all non-cancelled train runs again; why_new=#4767, a bisect plus a rebuild added runs to the denominator and could swing the rate without a new train; seam=fixtureSource; no_claim=gated trains, whose prefix refs sit outside the train prefix
+    const fx = fixture();
+    const gateRuns = (fx.responses[Object.keys(fx.responses).find(k => k.includes('/evals.yml/runs?'))!] as { workflow_runs: any[] }).workflow_runs;
+    const base = gateRuns.find(r => r.id === 9002)!;
+    const run = (id: number, branch: string, conclusion: string, hour: number) => ({ ...base, id, head_branch: branch, conclusion, created_at: `2026-10-23T${String(hour).padStart(2, '0')}:00:00Z` });
+    const red = base.head_branch as string;
+    const twice = 'train/gate.train-dddddddddddd-cccccccccccc-dddddd';
+    const cancelled = 'train/gate.train-eeeeeeeeeeee-cccccccccccc-eeeeee';
+    gateRuns.unshift(
+      run(9020, cancelled, 'cancelled', 17),
+      run(9019, twice, 'failure', 16),
+      run(9018, twice, 'timed_out', 15),
+      run(9017, red, 'success', 13),
+      run(9016, red, 'cancelled', 12),
+      run(9015, red, 'success', 11),
+    );
+    const rows = scorecardRows(collectScorecard(fixtureSource(fx, scratch()), options()));
+    const row = rows.find(r => r.id === 'red_train')!;
+    expect(row.value).toBe('67% (2 red of 3 trains; 0 red backstop, 0 red screens)');
+    expect(row.rule).toBe('distinct head branches starting with the train prefix, each counted once; cancelled runs excluded, and a branch with only cancelled runs left out; a train is red when any of its non-cancelled runs did not succeed, even if a later rebuild did');
+  });
+
+  test('free runs that ran no shards (reused main pushes) stay out of the free-retry count and its denominator (#3725)', () => {
+    // Value: protects=the free-retry rate is read over runs that executed shards only; fails_when=a reused run (no artifacts, reuse job green) counts as a zero-retry run again; why_new=#3725, after #3709 a main push that reuses its PR's run uploads nothing; seam=fixtureSource; no_claim=runs past --max-artifact-runs, which are not read
+    const fx = fixture();
+    const freeRuns = fx.responses[Object.keys(fx.responses).find(k => k.includes('/free-tests.yml/runs?'))!] as { workflow_runs: any[] };
+    const real = freeRuns.workflow_runs[0];
+    freeRuns.workflow_runs.splice(0, 0, { ...real, id: 8005, created_at: '2026-10-25T18:00:00Z' });
+    freeRuns.workflow_runs.splice(2, 0, { ...real, id: 8004, created_at: '2026-10-24T18:00:00Z' });
+    for (const id of [8004, 8005]) fx.responses[`repos/acme/widgets/actions/runs/${id}/attempts/1/jobs?per_page=100&page=1`] = { jobs: [
+      { id: 1, name: 'reuse', conclusion: 'success' }, { id: 2, name: 'free-plan', conclusion: 'skipped' }, { id: 3, name: 'free-tests', conclusion: 'success' }] };
+    const card = collectScorecard(fixtureSource(fx, scratch()), options());
+    const clean = collectScorecard(fixtureSource(fixture(), scratch()), options());
+    expect(card.unavailable).toEqual([]);
+    expect(card.freeRuns).toEqual(clean.freeRuns);
+    expect(card.freeRuns.map(r => [r.id, r.retries])).toEqual([[8003, 0], [8002, 0], [8001, 2]]);
+    expect([card.freeRunsSkipped, clean.freeRunsSkipped]).toEqual([2, 0]);
+    expect(byId(scorecardRows(card)).flaky).toBe('2 paid case(s) passed on their one rerun (rerun spend $1.10); 2 free-suite retries in 1 of 3 runs; 2 reused main push(es) left out');
   });
 
   test('a crew login list overrides the author_association rule', () => {
@@ -122,6 +163,82 @@ describe('factory-scorecard: recorded window', () => {
     expect(values.gates).toStartWith('unavailable (');
     expect(values.red_train).toStartWith('unavailable (');
     expect(values.merged).toBe('3 (crew 2, outside 1)');
+  });
+
+  test('--now closes the window: a PR, gate run, free run or release at or after now is left out, and the runs and issue queries carry the end', () => {
+    // Value: protects=every windowed line counts [now - since-days, now) only, so a past window counts nothing that happened after it; fails_when=a read filters on the window start alone or a query drops the end bound; why_new=GST-135: --now 2026-10-15 counted 290 merged PRs (every merge through the 2026-10-30 run) against 65 in the window, and the gate and release lines ignored --now; seam=none; no_claim=GitHub's server-side date filters, which the reads re-check per item
+    const fx = fixture();
+    const key = (part: string) => Object.keys(fx.responses).find(k => k.includes(part))!;
+    (fx.responses[key('/pulls?')] as any[]).unshift({ number: 106, title: 'merged at the window end', user: { login: 'garry' }, author_association: 'OWNER',
+      created_at: '2026-10-26T10:00:00Z', merged_at: '2026-10-26T12:00:00Z', updated_at: '2026-10-26T13:00:00Z', base: { ref: 'main' } });
+    fx.responses['repos/acme/widgets/issues/106/comments?per_page=100&page=1'] = [];
+    const gateRuns = fx.responses[key('/evals.yml/runs?')] as { workflow_runs: any[] };
+    gateRuns.workflow_runs.unshift({ ...gateRuns.workflow_runs.find(r => r.id === 9002), id: 9007, conclusion: 'success', created_at: '2026-10-26T12:30:00Z' });
+    const freeRuns = fx.responses[key('/free-tests.yml/runs?')] as { workflow_runs: any[] };
+    freeRuns.workflow_runs.unshift({ ...freeRuns.workflow_runs[0], id: 8004, created_at: '2026-10-26T13:00:00Z' });
+    (fx.responses[key('/releases?')] as any[]).unshift({ tag_name: 'v1.2.0', draft: false, prerelease: false, published_at: '2026-10-26T12:00:00Z' });
+    const source = fixtureSource(fx, scratch());
+    const card = collectScorecard(source, options());
+    expect(card.unavailable).toEqual([]);
+    expect(card.prs.map(p => p.number)).toEqual([101, 103, 102]);
+    expect(card.gates.map(g => g.id)).toEqual([9004, 9003, 9002, 9001]);
+    expect(card.freeRuns.map(r => r.id)).toEqual([8003, 8002, 8001]);
+    expect(card.releases.map(r => r.tag)).toEqual(['v1.0.0']);
+    const values = byId(scorecardRows(card));
+    expect(values.merged).toBe('3 (crew 2, outside 1)');
+    expect(values.lead_time).toBe('median 8.0h, p90 5.0d');
+    expect(values.gates).toBe('2 / 1 / 1; known cost $43.00 on 2 of 4 runs');
+    expect(values.releases).toBe('1 (v1.0.0)');
+    for (const workflow of ['/evals.yml/runs?', '/free-tests.yml/runs?']) {
+      expect(decodeURIComponent(source.calls.find(c => c.includes(workflow))!)).toContain('created=2026-10-19..2026-10-26');
+    }
+    const searches = source.calls.filter(c => c.startsWith('search/issues')).map(decodeURIComponent);
+    expect(searches).toEqual([
+      'search/issues?q=repo:acme/widgets is:issue created:2026-10-19T12:00:00Z..2026-10-26T11:59:59Z&per_page=1',
+      'search/issues?q=repo:acme/widgets is:issue closed:2026-10-19T12:00:00Z..2026-10-26T11:59:59Z&per_page=1',
+    ]);
+  });
+
+  test('a past window pages past newer releases, and a read that runs past the page cap is unavailable instead of partial', () => {
+    // Value: protects=a past window still finds its releases behind a full page of newer ones, and a PR read that never reaches the window start reports unavailable rather than a short count; fails_when=releases read page 1 only again or the PR loop exits at MAX_PAGES without throwing; why_new=adversarial review of GST-135 found both truncations silent for past windows; seam=none; no_claim=GitHub's ordering of releases beyond newest-first
+    const fx = fixture();
+    const releasesKey = (page: number) => `repos/acme/widgets/releases?per_page=100&page=${page}`;
+    const recorded = fx.responses[releasesKey(1)] as any[];
+    fx.responses[releasesKey(1)] = Array.from({ length: 100 }, (_, i) => ({ tag_name: `v2.0.${i}`, draft: false, prerelease: false, published_at: '2026-10-27T00:00:00Z' }));
+    fx.responses[releasesKey(2)] = recorded;
+    expect(collectScorecard(fixtureSource(fx, scratch()), options()).releases.map(r => r.tag)).toEqual(['v1.0.0']);
+    const pullsKey = (page: number) => `repos/acme/widgets/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=${page}`;
+    const capped = fixture();
+    for (let page = 1; page <= 20; page++) {
+      capped.responses[pullsKey(page)] = Array.from({ length: 100 }, (_, i) => ({ number: page * 1000 + i, title: 'closed without merge', user: { login: 'garry' },
+        author_association: 'OWNER', created_at: '2026-10-25T00:00:00Z', merged_at: null, updated_at: '2026-10-25T00:00:00Z' }));
+    }
+    const card = collectScorecard(fixtureSource(capped, scratch()), options());
+    expect(card.unavailable).toHaveLength(1);
+    expect(card.unavailable[0]).toStartWith('merged PRs: PRs updated since 2026-10-19T12:00:00.000Z ran past 20 pages of 100');
+    expect(byId(scorecardRows(card)).merged).toStartWith('unavailable (');
+  });
+
+  test('gate-run and release reads past the page cap are unavailable, and a release published late is found on a later page', () => {
+    // Value: protects=the gate, cost and red-train lines and the releases line report unavailable instead of a short count, and a draft published inside the window counts wherever it sits in GitHub's creation order; fails_when=either loop exits at MAX_PAGES without throwing, or release paging stops on a page's oldest publication again; why_new=review of GST-135 found only the merged-PR cap tested and the release stop relying on publication order; seam=none; no_claim=GitHub's 1,000-result limit on filtered workflow-run lists
+    const fx = fixture();
+    const releasesKey = (page: number) => `repos/acme/widgets/releases?per_page=100&page=${page}`;
+    fx.responses[releasesKey(1)] = Array.from({ length: 100 }, (_, i) => ({ tag_name: `v0.9.${i}`, draft: false, created_at: '2026-10-01T00:00:00Z', published_at: '2026-10-02T00:00:00Z' }));
+    fx.responses[releasesKey(2)] = [{ tag_name: 'v0.1.0', draft: false, created_at: '2026-09-01T00:00:00Z', published_at: '2026-10-20T00:00:00Z' }];
+    expect(collectScorecard(fixtureSource(fx, scratch()), options()).releases.map(r => r.tag)).toEqual(['v0.1.0']);
+    const capped = fixture();
+    const runsKey = Object.keys(capped.responses).find(k => k.includes('/evals.yml/runs?'))!.replace(/page=1$/, 'page=');
+    const run = (capped.responses[runsKey + '1'] as any).workflow_runs[0];
+    for (let page = 1; page <= 20; page++) {
+      capped.responses[runsKey + page] = { workflow_runs: Array.from({ length: 100 }, (_, i) => ({ ...run, id: page * 1000 + i })) };
+      capped.responses[releasesKey(page)] = Array.from({ length: 100 }, (_, i) => ({ tag_name: `v${page}.${i}`, draft: false, published_at: '2026-10-27T00:00:00Z' }));
+    }
+    const card = collectScorecard(fixtureSource(capped, scratch()), options());
+    expect(card.unavailable.some(u => u.startsWith('gate runs: gate runs in the window ran past 20 pages of 100'))).toBe(true);
+    expect(card.unavailable.some(u => u.startsWith('releases: releases published since 2026-10-19T12:00:00.000Z ran past 20 pages of 100'))).toBe(true);
+    const values = byId(scorecardRows(card));
+    expect(values.gates).toStartWith('unavailable (');
+    expect(values.releases).toStartWith('unavailable (');
   });
 
   test('--max-artifact-runs caps artifact reads: later runs count without cost or flake data', () => {
@@ -228,6 +345,176 @@ describe('factory-scorecard: recorded window', () => {
   });
 });
 
+describe('factory-scorecard: self-plumbing PR share', () => {
+  const filesKey = (pr: number, page = 1) => `repos/acme/widgets/pulls/${pr}/files?per_page=100&page=${page}`;
+  const withFiles = (files: Record<number, Array<{ filename: string; previous_filename?: string }>>) => {
+    const fx = fixture();
+    for (const [pr, list] of Object.entries(files)) fx.responses[filesKey(Number(pr))] = list;
+    return fx;
+  };
+  const plumbingRow = (fx: FixtureFile, plumbingPaths?: string[] | null) => {
+    const source = fixtureSource(fx, scratch());
+    const card = collectScorecard(source, options({ plumbingPaths }));
+    return { card, source, row: scorecardRows(card).find(r => r.id === 'plumbing')! };
+  };
+
+  test('unset or empty --plumbing-paths prints "not configured" and reads no changed-file list', () => {
+    // Value: protects=the share is opt-in: without globs the row says so and no per-PR files read is spent; fails_when=the row defaults to 0% or the files read runs without globs; why_new=new opt-in row; seam=fixtureSource; no_claim=live GitHub reads
+    for (const plumbingPaths of [undefined, null, []]) {
+      const { card, source, row } = plumbingRow(fixture(), plumbingPaths);
+      expect(card.plumbing).toBeNull();
+      expect(card.unavailable).toEqual([]);
+      expect(row.value).toBe('not configured (pass --plumbing-paths)');
+      expect(row.rule).toStartWith('off by default;');
+      expect(source.calls.filter(c => c.includes('/files?'))).toEqual([]);
+    }
+  });
+
+  test('a PR counts only when every changed path matches; mixed plumbing and product PRs count as product', () => {
+    // Value: protects=the every-file rule, rename old paths and a PR that lists no files; fails_when=one matching file is enough, a rename out of product code counts, or an empty list counts as plumbing; why_new=new row; seam=fixtureSource; no_claim=GitHub's 3,000-file listing limit
+    const fx = withFiles({
+      101: [{ filename: 'scripts/ci/run.sh' }, { filename: 'scripts/lib/a.ts' }],
+      102: [{ filename: 'scripts/ci/run.sh' }, { filename: 'src/app.ts' }],
+      103: [{ filename: 'scripts/moved.ts', previous_filename: 'src/moved.ts' }],
+    });
+    const { card, row } = plumbingRow(fx, ['scripts/**']);
+    expect(card.unavailable).toEqual([]);
+    expect(card.plumbing).toEqual({ globs: ['scripts/**'], prs: [101] });
+    expect(row.value).toBe('33% (1 of 3 merged PRs)');
+    expect(row.rule).toContain('matches one of: `scripts/**`');
+    fx.responses[filesKey(103)] = [];
+    expect(plumbingRow(fx, ['scripts/**']).row.value).toBe('33% (1 of 3 merged PRs)');
+  });
+
+  test('several comma-separated globs: a PR whose files spread across them counts, * stays inside one folder', () => {
+    // Value: protects=a file may match any one glob and the CLI string splits into globs; fails_when=all files must match the same glob or * crosses folders; why_new=new row; seam=fixtureSource; no_claim=none beyond protects
+    const globs = parsePlumbingPaths(' ./bin/*, .github/** ,, /scripts/');
+    expect(globs).toEqual(['bin/*', '.github/**', 'scripts/**']);
+    const fx = withFiles({
+      101: [{ filename: 'bin/gstack-x' }, { filename: '.github/workflows/ci.yml' }, { filename: 'scripts/a.ts' }],
+      102: [{ filename: 'bin/nested/tool' }],
+      103: [{ filename: '.github/CODEOWNERS' }],
+    });
+    const { card, row } = plumbingRow(fx, globs);
+    expect(card.plumbing!.prs).toEqual([101, 103]);
+    expect(row.value).toBe('67% (2 of 3 merged PRs)');
+  });
+
+  test('neutral release bookkeeping (changelog.d/**, docs/**) is ignored beside plumbing; neutral-only PRs stay non-plumbing', () => {
+    expect(NEUTRAL_PLUMBING_PATHS).toEqual(['changelog.d/**', 'docs/**']);
+    expect(DEFAULT_PLUMBING_PATHS).toContain('bin/gstack-pregate*');
+    expect(DEFAULT_PLUMBING_PATHS).toContain('bin/gstack-review-*');
+    const fx = withFiles({
+      101: [
+        { filename: 'bin/gstack-pregate' },
+        { filename: 'bin/gstack-review-plan' },
+        { filename: 'changelog.d/pregate-fix.md' },
+        { filename: 'docs/pregate.md' },
+      ],
+      102: [
+        { filename: 'docs/guide.md' },
+        { filename: 'changelog.d/docs-only.md' },
+      ],
+      103: [
+        { filename: 'bin/gstack-pregate' },
+        { filename: 'lib/product.ts' },
+        { filename: 'changelog.d/mixed.md' },
+      ],
+    });
+    const { card, row } = plumbingRow(fx, [...DEFAULT_PLUMBING_PATHS]);
+    expect(card.plumbing!.prs).toEqual([101]);
+    expect(row.value).toBe('33% (1 of 3 merged PRs)');
+    // Single-file neutral-only PRs also stay non-plumbing
+    const docsOnly = withFiles({
+      101: [{ filename: 'docs/a/b.md' }],
+      102: [{ filename: 'changelog.d/only.md' }],
+      103: [{ filename: 'scripts/ci.ts' }, { filename: 'changelog.d/ci.md' }],
+    });
+    expect(plumbingRow(docsOnly, ['scripts/**']).card.plumbing!.prs).toEqual([103]);
+  });
+
+  test('bisectCost sums API spend across bisect prefix artifacts and readGateRuns picks it up', () => {
+    const dirA = scratch();
+    const dirB = scratch();
+    const dirUncosted = scratch();
+    fs.writeFileSync(path.join(dirA, 'bisect-prefix.json'), JSON.stringify({
+      schema: 1, kind: 'train-bisect-prefix', cost_usd: 2.35, panels: [{ case: 'a', cost_usd: 2.35 }],
+    }));
+    // Legacy panel-only record without top-level cost_usd
+    fs.writeFileSync(path.join(dirB, 'bisect-prefix.json'), JSON.stringify({
+      schema: 1, kind: 'train-bisect-prefix', panels: [{ case: 'a', cost_usd: 1.1 }, { case: 'b', cost_usd: 0.45 }],
+    }));
+    fs.writeFileSync(path.join(dirUncosted, 'bisect-prefix.json'), JSON.stringify({
+      schema: 1, kind: 'train-bisect-prefix', cost_usd: null, panels: [{ case: 'a', cost_usd: null }],
+    }));
+    const dirExplicitNull = scratch();
+    fs.writeFileSync(path.join(dirExplicitNull, 'bisect-prefix.json'), JSON.stringify({
+      schema: 1, kind: 'train-bisect-prefix', cost_usd: null, panels: [{ case: 'a', cost_usd: 1.5 }, { case: 'b', cost_usd: null }],
+    }));
+    expect(bisectCost([dirA, dirB])).toBe(3.9);
+    expect(bisectCost([dirUncosted])).toBeNull();
+    expect(bisectCost([dirExplicitNull])).toBeNull();
+    expect(bisectCost([dirA, dirExplicitNull])).toBeNull();
+    const fx = fixture();
+    // Run 9004 has no report-verdict artifact in recorded fixture; give it two bisect prefix artifacts.
+    (fx.artifacts ??= {})['9004'] = {
+      'gstack-release-record-bisect-aaaaaaaaaaaa': {
+        'bisect-prefix.json': JSON.stringify({ schema: 1, kind: 'train-bisect-prefix', cost_usd: 1.75, panels: [{ case: 'x', cost_usd: 1.75 }] }),
+      },
+      'gstack-release-record-bisect-bbbbbbbbbbbb': {
+        'bisect-prefix.json': JSON.stringify({ schema: 1, kind: 'train-bisect-prefix', cost_usd: 2.25, panels: [{ case: 'x', cost_usd: 2.25 }] }),
+      },
+    };
+    // Combined verdict + bisect artifacts in one run sum both instead of dropping bisect spend.
+    (fx.artifacts ??= {})['9001'] = {
+      ...(fx.artifacts['9001'] ?? {}),
+      'gstack-release-record-bisect-cccccccccccc': {
+        'bisect-prefix.json': JSON.stringify({ schema: 1, kind: 'train-bisect-prefix', cost_usd: 1.5, panels: [{ case: 'x', cost_usd: 1.5 }] }),
+      },
+    };
+    const card = collectScorecard(fixtureSource(fx, scratch()), options());
+    const run9004 = card.gates.find(g => g.id === 9004)!;
+    expect(run9004.costUsd).toBe(4);
+    expect(run9004.costSource).toBe('artifact');
+    const run9001 = card.gates.find(g => g.id === 9001)!;
+    expect(run9001.costUsd).toBe(32);
+  });
+
+  test('zero merged PRs prints n/a; an unreadable files list or merged-PR list marks the row unavailable', () => {
+    // Value: protects=no 0/0 and no silent 0% when an input fails; fails_when=the share divides by zero or a failed files read prints a clean count; why_new=new row; seam=fixtureSource; no_claim=none beyond protects
+    const empty = fixture();
+    for (const key of Object.keys(empty.responses)) if (key.includes('/pulls?')) empty.responses[key] = [];
+    const none = plumbingRow(empty, ['scripts/**']);
+    expect(none.card.unavailable).toEqual([]);
+    expect(none.row.value).toBe('n/a (no merges)');
+    const partial = plumbingRow(withFiles({ 101: [{ filename: 'scripts/a.ts' }] }), ['scripts/**']);
+    expect(partial.card.unavailable).toHaveLength(1);
+    expect(partial.card.unavailable[0]).toStartWith('self-plumbing PRs: ');
+    expect(partial.row.value).toStartWith('unavailable (');
+    expect(byId(scorecardRows(partial.card)).merged).toBe('3 (crew 2, outside 1)');
+    for (const bad of [{ message: 'Not Found' }, [{ filename: 'scripts/a.ts' }, { status: 'added' }]]) {
+      const fx = withFiles({ 101: [{ filename: 'scripts/a.ts' }], 102: [{ filename: 'scripts/b.ts' }] });
+      fx.responses[filesKey(103)] = bad;
+      const malformed = plumbingRow(fx, ['**']);
+      expect(malformed.card.unavailable).toHaveLength(1);
+      expect(malformed.card.unavailable[0]).toStartWith('self-plumbing PRs: changed files of PR #103: unexpected response');
+      expect(malformed.row.value).toStartWith('unavailable (');
+    }
+    const noPrs = fixture();
+    for (const key of Object.keys(noPrs.responses)) if (key.includes('/pulls?')) delete noPrs.responses[key];
+    expect(plumbingRow(noPrs, ['scripts/**']).row.value).toStartWith('unavailable (');
+  });
+
+  test('empty or oversized globs are refused with a reason; bracket characters match literally', () => {
+    // Value: protects=a blank or uncompilable --plumbing-paths fails before any read instead of printing a share over no globs; fails_when=blanks pass through or globToRegExp errors escape unexplained; why_new=new flag; seam=none; no_claim=none beyond protects
+    expect(() => parsePlumbingPaths('')).toThrow('needs at least one glob');
+    expect(() => parsePlumbingPaths(' , ,')).toThrow('needs at least one glob');
+    expect(() => parsePlumbingPaths('x'.repeat(5000))).toThrow(/^x+: /);
+    const fx = withFiles({ 101: [{ filename: 'tools/[draft].md' }], 102: [{ filename: 'tools/d.md' }], 103: [{ filename: 'tools/[draft].md' }] });
+    expect(plumbingRow(fx, parsePlumbingPaths('tools/[draft]*')).card.plumbing!.prs).toEqual([101, 103]);
+  });
+});
+
 describe('factory-scorecard: pieces', () => {
   test('gate kind by train prefix, backstop and screen titles; outcome by conclusion', () => {
     expect(classifyGate({ branch: 'train/gate.train-x', title: 'E2E Evals [eval-bg gate.train-x]' }, 'train/')).toBe('train');
@@ -252,6 +539,14 @@ describe('factory-scorecard: pieces', () => {
     expect(passCount('no count here', new RegExp(DEFAULTS.passMarker, 'm'))).toBeNull();
   });
 
+  // Value: protects=a PR shipped three times at two rounds each reports 6 rounds, not the largest run's 2 (GST-2673); fails_when=the scorecard takes the max again; why_new=R51 counts per PR; seam=none; no_claim=bodies without a receipt, which keep the marker's max
+  test('receiptRounds sums R51 rounds across the receipt and its runs', () => {
+    const run = (c: string, id: string) => JSON.stringify({ head: c.repeat(40), run: id, review_loop: { passes: 2, blocking_found: 0, deferred: 0, fix_checks: 1, rounds: 2 } });
+    const body = '```gstack-ship-receipt\n' + JSON.stringify({ schema_version: 1, ...JSON.parse(run('c', 'r3')) }) + '\n```\n\n```gstack-receipt-runs\n' + run('a', 'r1') + '\n' + run('b', 'r2') + '\n```\n';
+    expect(receiptRounds(body)).toBe(6);
+    expect(receiptRounds('passes=2')).toBeNull();
+  });
+
   test('verdict cost reads collector-outcomes.json and ignores an unreadable one; flake records skip torn lines and unknown rerun cost', () => {
     const dir = scratch();
     fs.mkdirSync(path.join(dir, 'a', 'paid-report'), { recursive: true });
@@ -264,6 +559,15 @@ describe('factory-scorecard: pieces', () => {
       JSON.stringify({ kind: 'other', case: 'z', rerun_cost_usd: 9 }), ''].join('\n'));
     expect(flakeRecords([path.join(dir, 'a')])).toEqual({ flakes: 2, rerunUsd: 0.5 });
     expect(flakeRecords([path.join(dir, 'missing')])).toEqual({ flakes: 0, rerunUsd: 0 });
+  });
+
+  test('the window is end-exclusive at millisecond precision; the issue search range stays inside it at whole seconds', () => {
+    // Value: protects=a sub-second --now (the default, Date.now()) neither drops an issue at the end second nor counts one before the start; fails_when=either rounding in searchRange flips or inWindow stops rejecting unparsable timestamps; why_new=the --now test uses a whole-second now only; seam=none; no_claim=GitHub search's inclusive-range semantics
+    const w = { start: '2026-10-19T12:00:00.500Z', end: '2026-10-26T12:00:00.500Z' };
+    expect(searchRange(w)).toBe('2026-10-19T12:00:01Z..2026-10-26T12:00:00Z');
+    expect(searchRange({ start: '2026-10-19T12:00:00.000Z', end: '2026-10-26T12:00:00.000Z' })).toBe('2026-10-19T12:00:00Z..2026-10-26T11:59:59Z');
+    expect(['2026-10-19T12:00:00Z', '2026-10-19T12:00:01Z', '2026-10-26T12:00:00Z', '2026-10-26T12:00:01Z'].map(at => inWindow(at, w))).toEqual([false, true, true, false]);
+    expect([undefined, null, '', 'soon', Date.parse('2026-10-20T00:00:00Z')].map(at => inWindow(at, w))).toEqual([false, false, false, false, false]);
   });
 
   test('percentile is nearest-rank: p50 and p90 of small samples, null when empty', () => {
@@ -353,6 +657,24 @@ describe('factory-scorecard: the bin', () => {
     expect(help.status).toBe(0);
     expect(help.stdout).toContain('gstack-factory-scorecard [--repo owner/name]');
     expect(help.stdout).not.toContain(' * ');
+    expect(help.stdout).toContain('[--plumbing-paths <glob,glob>]');
+    const blank = run(['--plumbing-paths', ' , ', '--fixtures', FIXTURE], cwd);
+    expect(blank.status).toBe(2);
+    expect(blank.stderr).toContain('--plumbing-paths needs at least one glob');
+  });
+
+  test('--plumbing-paths turns the self-plumbing line on; without it the line says not configured', () => {
+    const cwd = scratch();
+    const off = run(['--repo', 'acme/widgets', '--fixtures', FIXTURE, '--now', '2026-10-26T12:00:00Z'], cwd);
+    expect(off.status, off.stderr).toBe(0);
+    expect(off.stdout).toContain('| Self-plumbing PR share | not configured (pass --plumbing-paths) |');
+    const fx = fixture();
+    for (const pr of [101, 102, 103]) fx.responses[`repos/acme/widgets/pulls/${pr}/files?per_page=100&page=1`] = [{ filename: pr === 102 ? 'src/app.ts' : 'bin/tool' }];
+    const file = path.join(cwd, 'with-files.json');
+    fs.writeFileSync(file, JSON.stringify(fx));
+    const on = run(['--repo', 'acme/widgets', '--fixtures', file, '--now', '2026-10-26T12:00:00Z', '--plumbing-paths', 'bin/**,scripts/**'], cwd);
+    expect(on.status, on.stderr).toBe(0);
+    expect(on.stdout).toContain('| Self-plumbing PR share | 67% (2 of 3 merged PRs) |');
   });
 
   test('the retro template runs the bin from the runtime root and reads its table', () => {

@@ -14,13 +14,14 @@
  */
 
 import { BrowserManager, markDaemonProcess } from './browser-manager';
+import { runInRequestTab } from './session-tabs';
 import { handleReadCommand, hasOutArg } from './read-commands';
 import { handleWriteCommand } from './write-commands';
 import { handleMetaCommand } from './meta-commands';
 import { hasActivePicker } from './cookie-picker-routes';
-import { COMMAND_DESCRIPTIONS, PAGE_CONTENT_COMMANDS, DOM_CONTENT_COMMANDS, wrapUntrustedContent, canonicalizeCommand, buildUnknownCommandError, ALL_COMMANDS } from './commands';
+import { COMMAND_DESCRIPTIONS, isPageContentInvocation, DOM_CONTENT_COMMANDS, wrapUntrustedContent, canonicalizeCommand, buildUnknownCommandError, ALL_COMMANDS } from './commands';
 import {
-  wrapUntrustedPageContent, datamarkContent,
+  wrapUntrustedPageContent, prependContentWarnings, datamarkContent,
   runContentFilters, type ContentFilterResult,
   markHiddenElements, getCleanTextWithStripping, cleanupHiddenMarkers,
 } from './content-security';
@@ -49,6 +50,8 @@ import { isProcessAlive } from './error-handling';
 import { allowedExtensionOrigin } from './extension-id';
 import { sanitizeBody, stripLoneSurrogates } from './sanitize';
 import { startSocksBridge, testUpstream, type BridgeHandle } from './socks-bridge';
+import { withRefusal } from './public-only';
+import { readPublicOnlySetting, startPublicOnlyProxy } from './public-only-proxy';
 import { parseProxyConfig, toUpstreamConfig, ProxyConfigError, serverProxyEnv, directProxyLogLine } from './proxy-config';
 import { writeReceipt } from '../../lib/egress-receipt';
 import { redactProxyUrl } from './proxy-redact';
@@ -155,6 +158,7 @@ let tunnelActive = false;
 let tunnelUrl: string | null = null;
 let tunnelListener: any = null;           // ngrok listener handle
 let tunnelServer: ReturnType<typeof Bun.serve> | null = null; // tunnel HTTP listener
+let tunnelStarting: Promise<StartTunnelResult> | null = null;
 
 export type { Surface };
 
@@ -399,8 +403,14 @@ type StartTunnelResult =
  *
  * On success, sets the module tunnel state (tunnelListener / tunnelUrl /
  * tunnelServer / tunnelActive) and records the tunnel in the state file.
+ * Concurrent calls from either caller share the one in-flight start.
  */
-async function startTunnel(opts: {
+async function startTunnel(opts: Parameters<typeof openTunnel>[0]): Promise<StartTunnelResult> {
+  tunnelStarting ??= openTunnel(opts).finally(() => { tunnelStarting = null; });
+  return tunnelStarting;
+}
+
+async function openTunnel(opts: {
   fetchHandler: (req: Request, server: any) => Promise<Response>;
   authtoken: string;
   consent: string;
@@ -466,6 +476,9 @@ async function startTunnel(opts: {
     try { if (tunnelListener) await tunnelListener.close(); } catch {}
     try { boundTunnel.stop(true); } catch {}
     tunnelListener = null;
+    tunnelServer = null;
+    tunnelUrl = null;
+    tunnelActive = false;
     return { ok: false, stage: 'ngrok', error: err };
   }
 }
@@ -607,7 +620,7 @@ function generateHelpText(): string {
 }
 
 // ─── Buffer (from buffers.ts) ────────────────────────────────────
-import { consoleBuffer, networkBuffer, dialogBuffer, addConsoleEntry, addNetworkEntry, addDialogEntry, type LogEntry, type NetworkEntry, type DialogEntry } from './buffers';
+import { consoleBuffer, networkBuffer, dialogBuffer, addConsoleEntry, addNetworkEntry, addDialogEntry, formatDialogLogLine, formatNetworkLogLine, type LogEntry, type NetworkEntry, type DialogEntry } from './buffers';
 
 export { consoleBuffer, networkBuffer, dialogBuffer, addConsoleEntry, addNetworkEntry, addDialogEntry, type LogEntry, type NetworkEntry, type DialogEntry };
 
@@ -663,10 +676,7 @@ async function flushBuffers() {
     const newNetworkCount = networkBuffer.totalAdded - lastNetworkFlushed;
     if (newNetworkCount > 0) {
       const entries = networkBuffer.last(Math.min(newNetworkCount, networkBuffer.length));
-      const lines = entries.map(e =>
-        `[${new Date(e.timestamp).toISOString()}] ${e.method} ${e.url} → ${e.status || 'pending'} (${e.duration || '?'}ms, ${e.size || '?'}B)`
-      ).join('\n') + '\n';
-      appendSecureFile(NETWORK_LOG_PATH, lines);
+      appendSecureFile(NETWORK_LOG_PATH, entries.map(formatNetworkLogLine).join('\n') + '\n');
       lastNetworkFlushed = networkBuffer.totalAdded;
     }
 
@@ -674,10 +684,7 @@ async function flushBuffers() {
     const newDialogCount = dialogBuffer.totalAdded - lastDialogFlushed;
     if (newDialogCount > 0) {
       const entries = dialogBuffer.last(Math.min(newDialogCount, dialogBuffer.length));
-      const lines = entries.map(e =>
-        `[${new Date(e.timestamp).toISOString()}] [${e.type}] "${e.message}" → ${e.action}${e.response ? ` "${e.response}"` : ''}`
-      ).join('\n') + '\n';
-      appendSecureFile(DIALOG_LOG_PATH, lines);
+      appendSecureFile(DIALOG_LOG_PATH, entries.map(formatDialogLogLine).join('\n') + '\n');
       lastDialogFlushed = dialogBuffer.totalAdded;
     }
   } catch (err: any) {
@@ -968,11 +975,11 @@ interface CommandResult {
  *   chainDepth: recursion guard — reject nested chains (depth > 0 means inside a chain)
  */
 async function handleCommandInternalImpl(
-  body: { command: string; args?: string[]; tabId?: number },
+  body: { command: string; args?: string[] },
   tokenInfo?: TokenInfo | null,
   opts?: { skipRateCheck?: boolean; skipActivity?: boolean; chainDepth?: number },
 ): Promise<CommandResult> {
-  const { args = [], tabId } = body;
+  const { args = [] } = body;
   const rawCommand = body.command;
 
   if (!rawCommand) {
@@ -1049,17 +1056,7 @@ async function handleCommandInternalImpl(
     if (!opts?.skipRateCheck && tokenInfo.token) recordCommand(tokenInfo.token);
   }
 
-  // Pin to a specific tab if requested (set by BROWSE_TAB env var, e.g. per-tab agent contexts).
-  // This prevents parallel agents from interfering with each other's tab context.
-  // Safe because Bun's event loop is single-threaded — no concurrent handleCommand.
-  let savedTabId: number | null = null;
-  if (tabId !== undefined && tabId !== null) {
-    savedTabId = browserManager.getActiveTabId();
-    // bringToFront: false — internal tab pinning must NOT steal window focus
-    try { browserManager.switchTab(tabId, { bringToFront: false }); } catch (err: any) {
-      console.warn('[browse] Failed to pin tab', tabId, ':', err.message);
-    }
-  }
+  // Pin to a specific tab: runInRequestTab (session-tabs.ts) already bound this request's tab (#1961).
 
   // ─── Tab ownership check (own-only tokens / pair-agent isolation) ──
   //
@@ -1070,7 +1067,7 @@ async function handleCommandInternalImpl(
   //
   // Skip for `newtab` — it creates a tab rather than accessing one.
   if (command !== 'newtab' && tokenInfo && tokenInfo.clientId !== 'root' && tokenInfo.tabPolicy === 'own-only') {
-    const targetTab = tabId ?? browserManager.getActiveTabId();
+    const targetTab = browserManager.getActiveTabId();
     if (!browserManager.checkTabAccess(targetTab, tokenInfo.clientId, { isWrite: isWriteInvocation(command, args), ownOnly: true })) {
       return {
         status: 403, json: true,
@@ -1117,6 +1114,36 @@ async function handleCommandInternalImpl(
       clientId: tokenInfo?.clientId,
     });
   }
+
+  const recordError = (error: string | undefined) => {
+    const errorDuration = Date.now() - startTime;
+    if (!opts?.skipActivity) {
+      emitActivity({
+        type: 'command_end',
+        command,
+        args,
+        url: browserManager.getCurrentUrl(),
+        duration: errorDuration,
+        status: 'error',
+        error,
+        tabs: browserManager.getTabCount(),
+        mode: browserManager.getConnectionMode(),
+        clientId: tokenInfo?.clientId,
+      });
+    }
+    writeAuditEntry({
+      ts: new Date().toISOString(),
+      cmd: command,
+      aliasOf: isAliased ? rawCommand : undefined,
+      args,
+      origin: browserManager.getCurrentUrl(),
+      durationMs: errorDuration,
+      status: 'error',
+      error,
+      hasCookies: browserManager.hasCookieImports(),
+      mode: browserManager.getConnectionMode(),
+    });
+  };
 
   try {
     let result: string;
@@ -1218,7 +1245,7 @@ async function handleCommandInternalImpl(
     // Scoped tokens: content filter + enhanced envelope + datamarking
     // Root tokens: basic untrusted content wrapper (backward compat)
     // Chain exempt from top-level wrapping (each subcommand wrapped individually)
-    if (PAGE_CONTENT_COMMANDS.has(command) && command !== 'chain') {
+    if (isPageContentInvocation(command, args) && command !== 'chain') {
       const isScoped = tokenInfo && tokenInfo.clientId !== 'root';
       if (isScoped) {
         // Run content filters
@@ -1226,6 +1253,7 @@ async function handleCommandInternalImpl(
           result, browserManager.getCurrentUrl(), command,
         );
         if (filterResult.blocked) {
+          recordError(filterResult.message);
           return { status: 403, json: true, result: JSON.stringify({ error: filterResult.message }) };
         }
         // Datamark text command output only (not html, forms, or structured data)
@@ -1237,14 +1265,20 @@ async function handleCommandInternalImpl(
         // warnings so both reach the LLM through the same CONTENT
         // WARNINGS header.
         const combinedWarnings = [...filterResult.warnings, ...hiddenContentWarnings];
-        result = wrapUntrustedPageContent(
-          result, command,
-          combinedWarnings.length > 0 ? combinedWarnings : undefined,
-        );
-      } else {
-        // Root token: basic wrapping (backward compat, Decision 2)
-        result = wrapUntrustedContent(result, browserManager.getCurrentUrl());
+        result = command === 'snapshot'
+          ? prependContentWarnings(result, combinedWarnings)
+          : wrapUntrustedPageContent(
+            result, command,
+            combinedWarnings.length > 0 ? combinedWarnings : undefined,
+          );
+      } else if (command !== 'snapshot') {
+        // Root token: basic wrapping (backward compat, Decision 2); snapshot wraps once in meta-commands.ts
+        result = command === 'cookies' ? wrapUntrustedContent(result, 'cookies (browser context)') : wrapUntrustedContent(result, browserManager.getCurrentUrl());
       }
+    } else if (command === 'tab-each' || (command === 'memory' && !args.includes('--json'))) {
+      // Root-only multi-tab commands echoing page-controlled tab titles/URLs; memory --json stays raw for programmatic consumers.
+      // Kept outside PAGE_CONTENT_COMMANDS so post-fan-out content filters cannot 403 after mutating subcommands already ran.
+      result = wrapUntrustedContent(result, `${command} (all open tabs)`);
     }
 
     // Activity: emit command_end (skipped for chain subcommands)
@@ -1268,7 +1302,7 @@ async function handleCommandInternalImpl(
       ts: new Date().toISOString(),
       cmd: command,
       aliasOf: isAliased ? rawCommand : undefined,
-      args: args.join(' '),
+      args,
       origin: browserManager.getCurrentUrl(),
       durationMs: successDuration,
       status: 'ok',
@@ -1277,53 +1311,12 @@ async function handleCommandInternalImpl(
     });
 
     browserManager.resetFailures();
-    // Restore original active tab if we pinned to a specific one
-    if (savedTabId !== null) {
-      try { browserManager.switchTab(savedTabId, { bringToFront: false }); } catch (restoreErr: any) {
-        console.warn('[browse] Failed to restore tab after command:', restoreErr.message);
-      }
-    }
     return { status: 200, result: tabWarning ? `${tabWarning}\n${result}` : result };
   } catch (err: any) {
-    // Restore original active tab even on error
-    if (savedTabId !== null) {
-      try { browserManager.switchTab(savedTabId, { bringToFront: false }); } catch (restoreErr: any) {
-        console.warn('[browse] Failed to restore tab after error:', restoreErr.message);
-      }
-    }
-
-    // Activity: emit command_end (error) — skipped for chain subcommands
-    const errorDuration = Date.now() - startTime;
-    if (!opts?.skipActivity) {
-      emitActivity({
-        type: 'command_end',
-        command,
-        args,
-        url: browserManager.getCurrentUrl(),
-        duration: errorDuration,
-        status: 'error',
-        error: err.message,
-        tabs: browserManager.getTabCount(),
-        mode: browserManager.getConnectionMode(),
-        clientId: tokenInfo?.clientId,
-      });
-    }
-
-    writeAuditEntry({
-      ts: new Date().toISOString(),
-      cmd: command,
-      aliasOf: isAliased ? rawCommand : undefined,
-      args: args.join(' '),
-      origin: browserManager.getCurrentUrl(),
-      durationMs: errorDuration,
-      status: 'error',
-      error: err.message,
-      hasCookies: browserManager.hasCookieImports(),
-      mode: browserManager.getConnectionMode(),
-    });
+    recordError(err.message);
 
     browserManager.incrementFailures();
-    let errorMsg = wrapError(err);
+    let errorMsg = withRefusal(wrapError(err), startTime);
     const hint = browserManager.getFailureHint();
     if (hint) errorMsg += '\n' + hint;
     return { status: 500, result: JSON.stringify({ error: errorMsg }), json: true };
@@ -1337,11 +1330,11 @@ async function handleCommandInternalImpl(
  * Do not bypass this by calling handleCommandInternalImpl directly.
  */
 async function handleCommandInternal(
-  body: { command: string; args?: string[]; tabId?: number },
+  body: { command: string; args?: string[]; tabId?: number; session?: string },
   tokenInfo?: TokenInfo | null,
   opts?: { skipRateCheck?: boolean; skipActivity?: boolean; chainDepth?: number },
 ): Promise<CommandResult> {
-  const cr = await handleCommandInternalImpl(body, tokenInfo, opts);
+  const cr = await runInRequestTab(browserManager, body, tokenInfo, () => handleCommandInternalImpl(body, tokenInfo, opts));
   return { ...cr, result: stripLoneSurrogates(cr.result) };
 }
 
@@ -1880,16 +1873,15 @@ export async function start() {
   safeUnlink(NETWORK_LOG_PATH);
   safeUnlink(DIALOG_LOG_PATH);
 
-  const port = await findPort();
-  LOCAL_LISTEN_PORT = port;
-
   // ─── Proxy config (D8 + codex F5) ──────────────────────────────
   // The CLI resolves the proxy (--proxy or env, #915). SOCKS5 with auth runs a
   // local 127.0.0.1 bridge to the authenticated upstream (Chromium can't do
   // SOCKS5 auth itself); HTTP/HTTPS or unauthenticated SOCKS5 pass through.
   let proxyBridge: BridgeHandle | null = null;
   const { url: proxyUrl, source: proxySource, bypass: proxyBypass, direct: proxyDirect } = serverProxyEnv(process.env);
-  if (proxyUrl) {
+  const publicOnly = readPublicOnlySetting(process.env); // #4812: BROWSER.md, "Public-only mode"
+  if (publicOnly.on) proxyBridge = await startPublicOnlyProxy(browserManager, publicOnly, proxyUrl, proxySource);
+  else if (proxyUrl) {
     let parsed;
     try {
       parsed = parseProxyConfig({
@@ -1968,6 +1960,11 @@ export async function start() {
 
   const startTime = Date.now();
 
+  // The port is probed free and then bound; pick it after the browser launch so the seconds Chromium takes to start are not
+  // a window in which another process can take it (Free Tests 41951644962: "Failed to start server. Is port 43780 in use?").
+  const port = await findPort();
+  LOCAL_LISTEN_PORT = port;
+
   // ─── Build the request handlers via buildFetchHandler factory ───
   // CLI path passes env-derived values; no beforeRoute hook. Phoenix uses
   // the same factory with its own cfg + overlay hook.
@@ -2019,7 +2016,8 @@ export async function start() {
     // D2 daemon-mismatch detection: CLI computes the same hash from its
     // resolved flags and refuses if it differs from this stored value.
     ...(process.env.BROWSE_CONFIG_HASH ? { configHash: process.env.BROWSE_CONFIG_HASH } : {}),
-    ...(proxyUrl ? { proxy: redactProxyUrl(proxyUrl), proxySource, proxyBypass } : proxyDirect ? { proxyDirect } : {}), // #915/#3440 refusal detail
+    ...(proxyUrl ? { proxy: redactProxyUrl(proxyUrl), proxySource, ...(publicOnly.on ? {} : { proxyBypass }) } : proxyDirect ? { proxyDirect } : {}), // #915/#3440 refusal detail
+    ...(publicOnly.on ? { publicOnly: true } : {}),
     // Xvfb child PID + start-time + display so disconnect (or a future
     // daemon launch on this state file) can validate-then-cleanup orphans
     // without clobbering a recycled PID.

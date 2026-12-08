@@ -10,7 +10,7 @@ import { extractImplementationPlan, checkPhaseImplementation, acceptedBlocks, ca
 import { autoplanPhaseCompletions } from '../../lib/autoplan-phase-publication';
 import { nativePathSpelling, ownedNativePath, sameNativePath, type ClaudeParentPublicEvent } from '../../lib/claude-journal-records';
 import { ownedRecordLimit, ownedRetainedLimit, type JournalPrefix, type OwnedRead, type OwnedReadMeasure } from '../../lib/claude-owned-journal';
-import { readGuardJournal, textResult, DEDUP_REPLY } from './guard-journal';
+import { bashJson, readGuardJournal, textResult, DEDUP_REPLY } from './guard-journal';
 import { REASONS, reasonCode, reasonText, type Detail, type ReasonCode } from './guard-reasons';
 import { logGuardDecision } from './guard-log';
 import { approveOwnedRead, renderSectionBase, userRenderRoot } from './owned-read';
@@ -59,7 +59,7 @@ export const SCHEMA_STRIPPED: Record<string, readonly string[]> = { Agent: ['run
 /** The reviewer dispatch input the guard accepts; snapshot manifests are unchanged by it. */
 export const AGENT_KEYS: readonly string[] = ['prompt', 'description', 'subagent_type', 'run_in_background'];
 /** The newest Claude Code release the pinned PTY runs and the schema canary have checked. */
-export const CHECKED_CLAUDE_CODE = '2.1.292';
+export const CHECKED_CLAUDE_CODE = '2.1.326';
 /**
  * Claude records the model's raw input in the journal but hands PreToolUse its
  * schema-parsed form: file_path resolved (C:\x/y becomes C:\x\y) and keys the
@@ -127,15 +127,19 @@ function driver(file: unknown, cwd: string, root: string): Phase | undefined {
   const phase = phaseName(file, cwd);
   if (!phase) return;
   const requested = requestedPath(cwd, file as string), base = path.basename(requested);
-  const canonical = path.join(root, 'autoplan', 'sections', base), actual = fs.realpathSync(requested);
-  if (samePath(fs.realpathSync(canonical), canonical)) {
-    if (samePath(actual, canonical)) return phase;
+  const canonical = path.join(root, 'autoplan', 'sections', base);
+  const real = (p: string): { path?: string; code?: string } => { try { return { path: fs.realpathSync(p) }; } catch (e) { return { code: (e as NodeJS.ErrnoException)?.code }; } };
+  const canonicalReal = real(canonical), actual = real(requested);
+  if (canonicalReal.path && samePath(canonicalReal.path, canonical)) {
+    if (actual.path && samePath(actual.path, canonical)) return phase;
     // setup serves the gbrain :user render (#2569) from exactly one render root,
     // whose section links point back into it. That render is this installation
     // only at its exact path and only with the install's bytes after that rewrite.
     const render = userRenderRoot();
-    if (render && samePath(actual, path.join(render, 'autoplan', 'sections', base)) &&
-        read(actual) === renderSectionBase(read(canonical), render)) return phase;
+    if (actual.path && render && samePath(actual.path, path.join(render, 'autoplan', 'sections', base)) &&
+        read(actual.path) === renderSectionBase(read(canonical), render)) return phase;
+    if (actual.code === 'ENOENT' || actual.code === 'ENOTDIR')
+      return fail('foreign_install', { cause: `the requested path ${requested} does not exist; read this installation's section file at ${canonical}` });
   }
   return fail('foreign_install');
 }
@@ -227,7 +231,7 @@ function checkpointResult(result: Event, tools: Tools, init: Invocation): { phas
   if (use?.name !== 'Bash' || use.order >= result.order) return;
   const text = textResult(result);
   if (text === undefined) return;
-  const output = JSON.parse(text);
+  const output = bashJson(text);
   if (!object(output) || !['ceo', 'design', 'dx', 'eng'].includes(output.phase) ||
       !ownPath(output.snapshotPath) || typeof output.nativePrompt !== 'string' || !object(output.baselineEdits)) return;
   const { nativePrompt, baselineEdits, ...identity } = output;
@@ -260,6 +264,7 @@ function initArguments(command: unknown, root: string): string[] | undefined {
 
 const INIT_MISMATCH_CAUSE = 'Snapshot init returned paths that do not match the canonical form of its own command arguments';
 const INIT_FAILED_CAUSE = 'The most recent snapshot init call failed; re-run the same init command with the same three paths';
+const INIT_UNPARSEABLE_CAUSE = 'The most recent snapshot init printed something other than its JSON result; re-run the same init command with the same three paths, without a leading cd';
 
 /** Diagnostic only, never binds: a Bash call that ran snapshot init in a shape the guard cannot bind (#3045). */
 const UNBINDABLE_INIT = /(?:gstack-autoplan-snapshot|SNAPSHOT_TOOL|\$\{?[A-Z_]+\}?"?)\S*\s+init\s/;
@@ -268,8 +273,8 @@ function invocation(events: Event[], root: string): Invocation {
   let bound: Invocation | undefined;
   let chosen: Record<string, any> | undefined;
   let unbindable = false;
-  // True while the most recent bindable init use errored (a later success clears it).
-  let lastErrored = false;
+  // The cause while the most recent bindable init use failed (a later success clears it).
+  let lastFailure: string | undefined;
   const tools = byTool(events);
   for (const use of events) {
     if (use.kind !== 'use' || use.name !== 'Bash') continue;
@@ -278,10 +283,12 @@ function invocation(events: Event[], root: string): Invocation {
     const results = tools.results(use.toolUseId).filter(x => x.order > use.order);
     if (results.length !== 1) fail('init_mismatch');
     // An errored init published nothing; a later correct init may still bind.
-    if (results[0]!.isError === true) { lastErrored = true; continue; }
+    if (results[0]!.isError === true) { lastFailure = INIT_FAILED_CAUSE; continue; }
     const text = textResult(results[0]!);
-    if (text === undefined) fail('init_failed');
-    const result = JSON.parse(text);
+    if (text === undefined) { lastFailure = INIT_FAILED_CAUSE; continue; }
+    let result: any;
+    // Output that is not the init's JSON bound nothing; a later correct init may still bind.
+    try { result = bashJson(text); } catch { lastFailure = INIT_UNPARSEABLE_CAUSE; continue; }
     // init reports canonical destinations (macOS /tmp is /private/tmp); canonicalize the argv the same way.
     let active: string, restore: string;
     try { active = canonicalDestination(args[1]!); restore = canonicalDestination(args[2]!); }
@@ -289,13 +296,13 @@ function invocation(events: Event[], root: string): Invocation {
     if (!object(result) || !samePath(result.sourcePlan, fs.realpathSync(args[0]!)) || !samePath(result.activePlan, active) ||
         !samePath(result.restorePath, restore) || typeof result.reused !== 'boolean' || !positive(result.originalBytes) ||
         !/^[a-f0-9]{64}$/.test(result.originalSha256)) fail('init_mismatch', { cause: INIT_MISMATCH_CAUSE });
-    lastErrored = false;
+    lastFailure = undefined;
     if (result.reused && bound && bound.activePlan === result.activePlan && bound.restorePath === result.restorePath) continue;
     chosen = result;
     bound = { activePlan: result.activePlan, restorePath: result.restorePath,
       originalSha256: result.originalSha256, start: results[0]!.order };
   }
-  if (lastErrored) fail('init_failed', { cause: INIT_FAILED_CAUSE });
+  if (lastFailure) fail('init_failed', { cause: lastFailure });
   if ((!chosen || !bound) && unbindable) fail('init_unbindable');
   if (!chosen || !bound) fail('init_required');
   const restore = read(bound.restorePath, true), active = read(bound.activePlan);
@@ -468,7 +475,15 @@ function requirePublication(phase: Phase, entryOrder: number, entered: Event[], 
   if (current) verifyCloseEdits(entered, closeOrder, init, cwd);
   const reports = entered.filter((e): e is Event & { kind: 'message' } => e.kind === 'message' && e.order > closeOrder &&
     autoplanPhaseCompletions({ status: 'ready', calls: [], assistantMessages: [e] }, 0).some(hit => hit.phase === number[phase]));
-  if (!reports.length) fail('publication_missing', { phase: number[phase] });
+  if (!reports.length) {
+    // A no-op publish whose message carries no visible text published nothing:
+    // its report went into reasoning, which the journal never shows (GST-3062).
+    const noops = entered.filter(e => e.kind === 'use' && e.order > closeOrder && e.name === 'Bash' &&
+      typeof e.input?.command === 'string' && /^\s*true\s+autoplan-published\b/.test(e.input.command));
+    if (noops.length && !noops.some(use => entered.some(e => e.kind === 'message' && sameMessage(e, use))))
+      fail('publication_not_visible', { phase: number[phase] });
+    fail('publication_missing', { phase: number[phase] });
+  }
   if (!flush) return;
   // Text in the same assistant message as a guarded call can be invisible to
   // PreToolUse. A report counts only when it is outside the journaled current

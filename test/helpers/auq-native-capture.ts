@@ -38,10 +38,30 @@ export interface NativeAuqCapture {
 }
 
 /** Neutral separators only: every graded word must come from this one question. */
+export interface SerializedQuestionSpan {
+  start: number;
+  end: number;
+}
+
+const SERIALIZED_QUESTION_SPANS = new Map<string, SerializedQuestionSpan>();
+const MAX_SERIALIZED_QUESTION_SPANS = 256;
+
+export function serializedQuestionSpan(text: string): SerializedQuestionSpan | undefined {
+  return SERIALIZED_QUESTION_SPANS.get(text);
+}
+
 export function serializeNativeAuq(question: NativePlanQuestion): string {
-  return [question.header, question.question,
+  const text = [question.header, question.question,
     ...question.options.map(option => [option.label, option.description].filter(value => value !== undefined).join('\n')),
   ].join('\n\n');
+  const start = question.header.length + 2;
+  const end = start + question.question.length;
+  if (SERIALIZED_QUESTION_SPANS.size >= MAX_SERIALIZED_QUESTION_SPANS) {
+    const oldest = SERIALIZED_QUESTION_SPANS.keys().next().value;
+    if (oldest !== undefined) SERIALIZED_QUESTION_SPANS.delete(oldest);
+  }
+  SERIALIZED_QUESTION_SPANS.set(text, { start, end });
+  return text;
 }
 
 /** Counting tolerates damaged labels; format capture must reject visible contradictions. */
@@ -313,7 +333,7 @@ Skip any system-audit / environment-setup / codebase-exploration steps. At the f
     session = await launchClaudePty({
       // Explicit tool approvals suffice. Bypass mode introduces a separate
       // safety-consent screen in a fresh CLI config; never accept that screen.
-      cwd, model, seedSkills: false, permissionMode: 'default',
+      cwd, model, seedSkills: false, permissionMode: 'default', priceTranscript: false,
       observeScreen: true, observeSetupQuestions: true,
       timeoutMs: Math.max(1, deadline - Date.now()),
       // Explicit availability as well as approval: no Bash/Agent/Skill or MCP.

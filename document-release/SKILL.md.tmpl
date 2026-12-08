@@ -9,7 +9,7 @@ description: |
   detects architecture diagram drift, polishes CHANGELOG voice with a sell-test
   rubric, cleans up TODOS, and optionally bumps VERSION. Surfaces documentation
   debt in the PR body. Use when asked to "update the docs", "sync documentation",
-  or "post-ship docs". Proactively suggest a documentation audit before merge. (gstack)
+  or "post-ship docs". Runs before merge. (gstack)
 allowed-tools:
   - Bash
   - Read
@@ -31,7 +31,7 @@ triggers:
 # Document Release: Documentation Audit and Update
 
 Keep relevant docs accurate and user-forward. Standalone `/document-release` runs after
-commit, before merge; `/ship` runs a narrowed audit before final commit/verification,
+commit, before merge; `/gstack-ship` runs a narrowed audit before final commit/verification,
 including selected uncommitted content.
 
 Make factual updates directly; ask about risky or subjective decisions in standalone mode.

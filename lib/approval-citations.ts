@@ -26,10 +26,11 @@
  * the current scope, so a later effect change invalidates it.
  * Caller: bin/gstack-ship-receipt write (APPROVAL_CITATION_MISSING).
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from './spawn-sync';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runApprovalScan, type ApprovalHit, type ApprovalScope } from './approval-classes';
+import { agentWords } from './gate-list';
 import { sha256File } from './headless-artifacts';
 import { isUnavailable, loadPolicyFromBase } from './ship-policy';
 
@@ -78,6 +79,7 @@ function planGate(dir: string, run: Record<string, any>): Resolution {
   const p1 = readJsonl(path.join(dir, 'decisions.jsonl')).find(d => d.label === 'P1' && d.gate_rev === rev);
   const approved = run.status === 'complete' && typeof gate.plan === 'string' && !['c', 'e'].includes(gate.plan) && p1 && p1.chosen === gate.plan && p1.status !== 'pending';
   if (!approved) return { state: 'rejected', why: `run ${run.run} holds this plan but its gate is not APPROVED (status ${run.status}, p1 ${p1?.chosen ?? 'unanswered'})` };
+  if (agentWords(p1)) return { state: 'rejected', why: `run ${run.run}: its gate was answered in ${agentWords(p1)}'s own words, not the owner's` };
   return { state: 'resolved', evidence: `plan ${run.run} gate_rev=${rev} p1=${gate.plan} answered_by=${gate.answered_by ?? p1.answered_by ?? 'unrecorded'}`, text: fs.readFileSync(planFile, 'utf8') };
 }
 
@@ -198,7 +200,7 @@ export type ReceiptApproval =
   | { kind: 'skip' }
   | { kind: 'ok'; approval: Record<string, unknown>; note?: string }
   | { kind: 'invalid'; lines: string[] }
-  | { kind: 'error'; message: string; code?: 'APPROVAL_SOURCE_UNAVAILABLE' }
+  | { kind: 'error'; message: string; code?: 'APPROVAL_DIFF_UNREADABLE' }
   | { kind: 'missing'; missing: MissingApproval[] };
 
 const reportOnly = (hits: ApprovalHit[]) => hits.map(h => `${h.class} ${h.file}:${h.line} (${h.text})`);
@@ -208,7 +210,7 @@ export function approvalForReceipt(req: ReceiptApprovalRequest): ReceiptApproval
   const outcome = runApprovalScan({ repoRoot: req.repoRoot, base: req.base, head: req.head });
   if ('unavailable' in outcome) return { kind: 'ok', approval: { source: outcome.source, status: 'unavailable', detail: outcome.unavailable, classes: [] }, note: `APPROVAL_CLASSES: unavailable (${outcome.unavailable}); approval classes were not checked` };
   if ('errors' in outcome) return { kind: 'invalid', lines: outcome.errors.map(e => `${e.message} at ${e.path || '<root>'} (${outcome.source})`) };
-  if ('error' in outcome) return { kind: 'error', message: outcome.error, ...(outcome.unreadable ? { code: 'APPROVAL_SOURCE_UNAVAILABLE' as const } : {}) };
+  if ('error' in outcome) return { kind: 'error', message: outcome.error, ...(outcome.unreadable ? { code: 'APPROVAL_DIFF_UNREADABLE' as const } : {}) };
   const { scan, absent } = outcome;
   if (absent && !scan.report_only.length) return { kind: 'skip' };
   const policy = loadPolicyFromBase(req.repoRoot, req.base);

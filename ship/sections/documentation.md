@@ -8,11 +8,14 @@ Store-only releases audit `read-only` before distribution, without branch gates 
 never a third attempt, even after Step 16 changes. Increment before each launch
 or inline takeover, including failed launches; inline work follows the same
 validation gates. A stale snapshot is neither a new attempt nor a current audit.
+A Prepare `snapshot` that refuses (`DOCS_RUN_FOLDER_MISSING`: its `--out` folder does not exist yet) launched nothing and spends no attempt: create the folder, rerun it.
+Save each child's output and run `~/.claude/skills/gstack/bin/gstack-docs-candidate attempt <output> --state <record dir>/docs-attempts.json`:
+`ATTEMPT: not-counted` (its install check refused it before any audit) takes the increment back once; run the install fix, then relaunch.
 Save the child handle. An exited child with missing output is stopped, but its audit is blocked.
 
 **Entry:** First entry runs
 `_EX=$(git rev-parse --git-path info/exclude 2>/dev/null) && mkdir -p "$(dirname "$_EX")" && { grep -qxF '/.gstack/tmp/' "$_EX" 2>/dev/null || echo '/.gstack/tmp/' >> "$_EX"; }`
-(the shared `.gstack/tmp` exclude), then `rm -f .gstack/tmp/docs-audit.json` (an
+(the shared `.gstack/tmp` exclude), then `rm .gstack/tmp/docs-audit.json 2>/dev/null || true` (an
 earlier run's record would pass as this run's) and launches the initial audit. On reentry, reuse only this invocation's validated audit or named-risk decision whose accepted
 base/input hashes still match; retain its actual status and scope. Otherwise use
 Blocked recovery, not an unconditional launch.
@@ -28,10 +31,12 @@ Reentry never resets the count or authorizes a launch.
    Read-only audits must not fetch/merge.
 3. Discover docs roots/authored templates per audit-scope, pause other writers,
    and save the candidate outside the product tree in one call:
-   `~/.claude/skills/gstack/bin/gstack-docs-candidate snapshot --out <private.json> --audit-id <fresh id> --mode <edit|read-only> --base <sha> --docs <root or generated output>...`
+   `~/.claude/skills/gstack/bin/gstack-docs-candidate snapshot --out <private.json> --audit-id <fresh id> --mode <edit|read-only> --base <sha> --docs <root or generated output>... --run <the invocation record's path>`
    (`--select <path>` narrows release paths). It records HEAD, branch, index, path
    lists and hashes of release paths, generated outputs and docs, NUL-safely. Read only new files' content;
    the helper hashes the rest. Fill the prompt placeholders with literal candidate values.
+   In `edit` mode, `--docs` names roots, sources and generated outputs discovery found, never a `SKILL.md` or
+   `SKILL.md.tmpl`: a skill edit after review is a code change and costs another review round, so a change one needs goes in the PR body as a note.
 
 ## Launch the audit
 
@@ -56,7 +61,7 @@ Reentry never resets the count or authorizes a launch.
 > - `schema_version`: integer 1; `audit_id`: the exact supplied string.
 > - `status`: updated/current/blocked.
 > - `files_updated`, `files_reviewed`, `blockers`, `decisions`: string arrays. Paths are unique repo-relative files, not globs.
-> - `documentation_section`: nonempty Markdown with scope, result and debt, without a ## Documentation heading. No extra or legacy fields.
+> - `documentation_section`: the complete section itself, never a placeholder: nonempty Markdown with scope, result and debt, without a ## Documentation heading. Spell every key exactly as listed; no extra or legacy fields.
 >
 > Completed audits without blockers are `updated` if edited, otherwise `current`; describe scope even without docs. Failed/incomplete audits are `blocked`, with reasons/partial edits. Read-only corrections block. Metadata observations go only in decisions.
 
@@ -67,10 +72,17 @@ Reentry never resets the count or authorizes a launch.
 1. **Collect.** Inspect the child handle for terminal completion and final output
    within ~10 minutes; launch metadata is not completion. On failure/deadline,
    use recovery before another writer.
-2. **Check output.** Parse only the LAST nonempty line. Require every field/type,
-   exact audit id, schema, status invariant and actual spawned marker above, as
-   echoed in the child output; state files are not evidence of it.
-   Never default or reconstruct missing values.
+2. **Check output.** Save the output, then run
+   `~/.claude/skills/gstack/bin/gstack-docs-candidate result <output> --audit-id <audit-id> --out-dir <record dir>`.
+   It takes the LAST nonempty line as the result, trims whitespace around keys and requires
+   every field/type, exact audit id, schema and status invariant. `DOCS_RESULT: ok`
+   saves `<audit-id>-result.json` and the section unchanged as `<audit-id>-documentation.md`;
+   `DOCS_RESULT_INVALID` names each bad key and prints a `RETRY_NOTE:`, or `FORMAT_REPAIR:` when
+   only the line's shape is wrong, text follows it, or it drops an earlier blocked line (blocked carries over): then, once and using no attempt, send `gstack-docs-candidate
+   repair-prompt <output> --audit-id <audit-id>`'s output to one fresh agent with no tools (never the writer child),
+   and rerun `result` on its reply adding `--repair-of <output>`; a refusal prints `RETRY_NOTE:`. Also require
+   the actual spawned marker above, as echoed in the child output; state files are
+   not evidence of it. Never default or reconstruct missing values.
 3. **Check ownership.** Run `gstack-docs-candidate compare <candidate>`.
    Compare actual changes against the candidate, enforcing
    prompt/audit-scope permissions and protected-file exclusions. HEAD and index
@@ -95,9 +107,10 @@ It reads `docs.caps` from `origin/<base>`'s `.gstack/ship-policy.json`, never th
 branch's copy (a PR cannot raise its own cap), prints one `DOCS_CAP: <path> <bytes>/<max> ok|over` line per cap
 (`DOCS_CAP: none declared` without any) and exits 1 on any `over` or absent file: a
 blocked audit, repaired by trimming that file, never by raising the cap. Then save for Step 16 only post-child hashes (rerun the Prepare `snapshot`
-with only `--out <audit-id>-post.json` changed; Step 16 `compare`s it; never type
-hashes), status, and the section copied unchanged as the sole content of a private
-`<audit-id>-documentation.md`. That file is the section's single source;
+with only `--out <audit-id>-post.json` changed and `--pre <its Prepare snapshot>` added,
+plus, on a re-audit, `--carry <the earlier audit's -post.json>`, or `--carry-stopped <its Prepare snapshot>` when it stopped before its post snapshot
+(each flag once), so receipt write resets both audits' files; Step 16 `compare`s it; never type hashes), status, and keep the `<audit-id>-result.json` and private `<audit-id>-documentation.md`
+that `result` wrote. That section file is the section's single source;
 reports and Step 19 insert it by command (`cat`) where they can, never retyped or edited.
 Save records once; cite files by path, never copying their content.
 Print `Documentation: updated` with paths or `Documentation: current` with scope,
@@ -121,9 +134,13 @@ auto-commit or push unexpected child commits.
    STOP ship. Reject late results from abandoned ids.
 2. If an attempt remains and either the audited inputs changed or
    a concrete launch/input/permission correction or reviewed patch repair is available,
-   apply any repair with user approval for risky edits.
+   apply any repair with user approval for risky edits. A `DOCS_RESULT_INVALID`
+   result is such a correction: end the remaining attempt's prompt with its
+   `RETRY_NOTE:` text verbatim.
    Repeat Prepare using current inputs and a fresh id/snapshot, run the remaining
-   attempt, then validate it through Parent processing.
+   attempt, then validate it through Parent processing. When the stopped audit saved no post
+   snapshot, the re-audit's post snapshot takes `--carry-stopped <the stopped audit's Prepare snapshot>` in place of
+   `--carry`, so receipt write resets the stopped audit's edits too.
 3. Otherwise STOP before commit/publication and do not launch another child.
    AskUserQuestion: stop for repair (recommended), or ship with the specific named
    documentation risk. Only an actual user exception counts, never a default,
@@ -135,4 +152,7 @@ auto-commit or push unexpected child commits.
    `.gstack/tmp/docs-audit.json` as `{"status":"blocked","scope":"<scope>","exception":{"accepted_by":"<owner>","date":"<YYYY-MM-DD>","via":"<their reply or review reference>","reason":"<their words, one line>"}}`;
    the PR body's Documentation section repeats it word for word, and
    `gstack-ship-receipt write --docs` refuses a blocked record without one
-   (`DOCS_AUDIT_BLOCKED`). An unattended run has no owner to accept: it stops here.
+   (`DOCS_AUDIT_BLOCKED`). Then save Step 16's post snapshot from it: the Prepare
+   `snapshot` with `--out <audit-id>-post.json --exception .gstack/tmp/docs-audit.json`;
+   finish refuses a blocked audit whose post snapshot lacks it. An unattended run has no owner to accept: it stops here.
+   Its stop names the failure's own code (`DOCS_RESULT_INVALID` and its keys for a malformed result).

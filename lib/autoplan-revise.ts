@@ -13,7 +13,10 @@
  * are all below High (no user challenge, no newly in-scope phase) applies
  * without re-review: the touched phases' reviewed hash is rebound to the
  * revision and `applied_without_rereview` is journaled; anything unsure
- * reopens. One recoverable transaction: the staged plan and state are
+ * reopens. A phase at its round cap is not reopened: an edit that only
+ * takes recommendations the owner approved in his own words is accepted
+ * with one UNREVIEWED note (`ownerTookRecs`, GST-3753); any other edit
+ * becomes one gate item for all the capped phases. One recoverable transaction: the staged plan and state are
  * written and `revise_intent` journaled before anything moves; `resume`
  * (recoverRevise) completes an interrupted revise from the stage.
  */
@@ -22,10 +25,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { exportRun } from './autoplan-export';
 import { applyRenames, approve, closeDraftDirections, finishGate, planReopen } from './autoplan-gate';
-import { carryLines, voidPendingCheck } from './autoplan-carry';
-import { atCap, escalateLine, pendingDeltas, roundCap, roundOf } from './autoplan-budget';
-import { diffStat, lineDiff } from './autoplan-confirm';
+import { carryLines, keepPlanFile, voidPendingCheck } from './autoplan-carry';
+import { atCap, OWNER_RECS_AT_CAP, ownerTookRecs, pendingDeltas, roundCap, roundOf, unreviewedLine, unreviewedRevisions } from './autoplan-budget';
+import { isGstackActor, OWNER_REF, OWNER_REF_SHAPE } from './ruled-notes';
+import { diffStat, earlierRows, lineDiff } from './autoplan-confirm';
 import { SETTLEABLE_CHANGES } from './autoplan-reconcile';
+import { sectionHeadings } from '../bin/gstack-autoplan-snapshot';
 import { normalizeRevision, reviewHash, scaffold } from './autoplan-plan-text';
 import { parseScopeTokens } from './autoplan-scope';
 import { PHASES, detectScope, extractHeading, phaseOrder, type Phase, type ScopeFlags } from './autoplan-prompts';
@@ -36,8 +41,17 @@ export interface ReviseResult { state: RunState; reopened: Phase[]; lines: strin
 
 const amendmentLine = (state: RunState) => `AMENDMENTS: pending=${pendingAmendments(state).map(a => a.decision).join(',') || 'none'}`;
 
-/** The revised plan's text as the run reviews it (cut to the run's heading; scaffolded when the run was). */
-function revisionText(state: RunState, file: string): string {
+/** Whether the run's first plan had no section headings, so init reviewed it whole: the restore point holds its exact bytes. */
+function firstPlanBare(state: RunState): boolean {
+  try { return !sectionHeadings(fs.readFileSync(state.restore, 'utf8')).length; } catch { return false; }
+}
+
+/**
+ * The revised plan's text as the run reviews it (cut to the run's heading). One missing heading is scaffolded
+ * when the first `next` accepted a plan without both (a scaffolded run, or a plan with no headings at all);
+ * a run that started with both headings keeps refusing a revision that drops one, as `next` does.
+ */
+function revisionText(state: RunState, file: string): { text: string; added?: string } {
   if (!fs.existsSync(file)) throw new RunError('PLAN_SECTIONS_INVALID', `${file}: not found`, 3);
   let text = fs.readFileSync(file, 'utf8');
   if (state.plan_heading) {
@@ -46,8 +60,9 @@ function revisionText(state: RunState, file: string): string {
     text = section;
   }
   const diag = scaffold(text);
-  if (diag.problem && !(state.scaffolded && diag.text)) throw new RunError('PLAN_SECTIONS_INVALID', `${file}: ${diag.problem}`, 3);
-  return diag.text ?? text;
+  if (diag.problem && !diag.text) throw new RunError('PLAN_SECTIONS_INVALID', `${file}: ${diag.problem}`, 3);
+  if (diag.problem && !state.scaffolded && !firstPlanBare(state)) throw new RunError('PLAN_SECTIONS_INVALID', `${file}: ${diag.problem}; this run's first plan had both headings, so its revisions keep both`, 3);
+  return { text: diag.text ?? text, added: diag.added };
 }
 
 function settleAmendments(state: RunState, ids: string[], status: 'incorporated' | 'withdrawn' | 'settled', at: string, extra: Record<string, unknown> = {}): Array<Record<string, unknown>> {
@@ -83,27 +98,29 @@ function settleEvidence(state: RunState, ids: string[], revised?: string): { pla
   }
   if (revised) return { plan_sha256: revised, changes };
   let input = '';
-  try { input = state.plan_input && fs.existsSync(state.plan_input) ? reviewHash(revisionText(state, state.plan_input)) : active; } catch { /* unreadable: refused below */ }
+  try { input = state.plan_input && fs.existsSync(state.plan_input) ? reviewHash(revisionText(state, state.plan_input).text) : active; } catch { /* unreadable: refused below */ }
   if (input !== active) throw new RunError('AMENDMENT_NOT_SETTLEABLE', `the plan file has edits the run has not reviewed (active ${active.slice(0, 12)}, plan file ${input.slice(0, 12) || 'unreadable'}); revise --plan <file> --incorporates <ids> --settle ${ids.join(',')} instead`, 3);
   return { plan_sha256: active, changes };
 }
 
 const SEVERITY_ORDER = ['Informational', 'Low', 'Medium', 'High', 'Critical'];
 export const BELOW_HIGH = ['Informational', 'Low', 'Medium'];
+/** A finding that changes these is re-reviewed whatever its severity: the owner took a reviewer's scope, direction or cost change. */
+const REREVIEWED_CHANGES = ['scope', 'direction', 'cost'];
 
 /**
  * The severity an incorporated decision resolves to: the highest of the findings its gate item named (the
  * decisions.jsonl origin's ids, looked up in that phase's bound rows). `unknown` when the row, its origin or a
- * finding is missing; `challenge` for a user challenge, whose direction change is always re-reviewed.
+ * finding is missing; `challenge` for a user challenge or a scope, direction or cost change, which is always re-reviewed.
  */
 export function decisionSeverity(state: RunState, decision: string): string {
   const row = readDecisions(state.out).find(d => d.id === decision);
   const [phase, ids] = row?.origin?.split('|') ?? [];
   if (!phase || !ids || !state.phases[phase]?.closed_at) return 'unknown';
-  const rows = [...voiceRows(state, phase, 'native'), ...voiceRows(state, phase, 'outside')];
+  const rows = [...voiceRows(state, phase, 'native'), ...voiceRows(state, phase, 'outside'), ...earlierRows(state, phase)];
   const found = ids.split('+').filter(id => id && id !== 'null').map(id => rows.find(r => r.id === id));
   if (!found.length || found.some(f => !f)) return 'unknown';
-  if (found.some(f => (f as { user_challenge?: boolean }).user_challenge)) return 'challenge';
+  if (found.some(f => (f as { user_challenge?: boolean }).user_challenge || REREVIEWED_CHANGES.includes((f as { changes?: string }).changes ?? ''))) return 'challenge';
   return found.map(f => f!.severity).reduce((a, b) => (SEVERITY_ORDER.indexOf(b) > SEVERITY_ORDER.indexOf(a) ? b : a));
 }
 
@@ -112,9 +129,7 @@ function approveOrRegate(state: RunState, at: string): string[] {
   if (pendingDeltas(state).length) {
     finishGate(state);
     const carried = carryLines(state);
-    if (state.status !== 'gate_pending') return carried;
-    const escalate = escalateLine(state);
-    return [...carried, `GATE: gate_rev=${state.gate_rev} (a plan change after a round cap needs the owner) render with: gstack-gate render ${path.join(state.out, 'gate.json')}`, ...(escalate ? [escalate] : [])];
+    return carried;
   }
   return [...approve(state, at), `APPROVED: gate_rev=${state.gate_rev} (every accepted change is in the plan or settled)`];
 }
@@ -147,7 +162,7 @@ export function reviseRun(o: ReviseOptions): ReviseResult {
     return { state, reopened: [], lines };
   }
   const file = path.resolve(o.plan);
-  const text = revisionText(state, file);
+  const { text, added: scaffoldedHeading } = revisionText(state, file);
   let newHash: string;
   try { newHash = reviewHash(text); } catch (e: any) { throw new RunError('PLAN_SECTIONS_INVALID', `${file}: ${e.message}`, 3); }
   const oldHash = reviewHash(fs.readFileSync(state.active_plan, 'utf8'));
@@ -165,15 +180,17 @@ export function reviseRun(o: ReviseOptions): ReviseResult {
 
   const flags = (state.scope_flags ?? (state.scope.cli_flags ? parseScopeTokens(state.scope.cli_flags, 'run.json') : { ui: state.scope.source === 'flags' ? state.scope.ui : undefined, developerTool: state.scope.developer_tool, agentPrimary: state.scope.agent_primary })) as ScopeFlags;
   const detected = detectScope(path.join(staging, FILES.active), o.cwd, flags, file);
-  const order = PHASES.filter(p => state.phase_order.includes(p) || phaseOrder(detected).includes(p));
+  // A lean run keeps its one phase: scope the revision adds becomes a lens, never another reviewer.
+  const order = state.lean ? state.phase_order : PHASES.filter(p => state.phase_order.includes(p) || phaseOrder(detected).includes(p));
   const added = order.filter(p => !state.phase_order.includes(p));
   const opened = state.phase_order.filter(p => state.phases[p]?.snapshot);
   const changed = opened.filter(p => state.phases[p]!.snapshot !== newHash);
   const touched = state.phase_order.filter(p => changed.includes(p) || (p === 'eng' && opened.includes('eng') && changed.length > 0));
   // Below-High decisions only, every touched phase closed, nothing newly in scope (no added phase, docs-only still holds): the edit is theirs, so no re-review.
   const severities = incorporates.map(id => [id, decisionSeverity(state, id)] as const);
-  const quiet = severities.length > 0 && severities.every(([, sev]) => BELOW_HIGH.includes(sev)) && touched.length > 0 && !added.length
-    && touched.every(p => state.phases[p]?.closed_at) && !(state.scope.docs_only && !detected.docs_only);
+  // A lean run has one gate revision (R65): the owner's accepted changes apply without re-review whatever their severity.
+  const quiet = severities.length > 0 && (!!state.lean || severities.every(([, sev]) => BELOW_HIGH.includes(sev))) && touched.length > 0 && !added.length
+    && touched.every(p => state.phases[p]?.closed_at) && (!!state.lean || !(state.scope.docs_only && !detected.docs_only));
   // A phase that used its last round is not reopened: the delta becomes an owner gate item, so the cap neither loops nor hides it.
   const capped = quiet ? [] : touched.filter(p => atCap(state, p));
   const reopen = quiet ? [] : touched.filter(p => !capped.includes(p));
@@ -183,10 +200,13 @@ export function reviseRun(o: ReviseOptions): ReviseResult {
   voidPendingCheck(state, 'the plan was revised');
 
   const renames = reopen.length ? planReopen(state, reopen, state.gate_rev ?? 0, `revise v${k}`) : [];
+  const words = capped.length ? ownerTookRecs(state, [...incorporates, ...settle]) : undefined;
+  const approved = words ? { decided_at: at, basis: OWNER_RECS_AT_CAP, decisions: [...incorporates, ...settle] } : {};
   for (const phase of capped) {
-    (state.capped_deltas ??= []).push({ k, phase, round: roundOf(state, phase), cap: roundCap(state, phase)!, old_plan_sha256: oldHash, new_plan_sha256: newHash, ...delta, status: 'pending', at });
-    journal(out, { event: 'cap_delta', k, phase, round: roundOf(state, phase), cap: roundCap(state, phase), old_plan_sha256: oldHash, new_plan_sha256: newHash, ...delta });
+    (state.capped_deltas ??= []).push({ k, phase, round: roundOf(state, phase), cap: roundCap(state, phase)!, old_plan_sha256: oldHash, new_plan_sha256: newHash, ...delta, status: words ? 'accepted' : 'pending', at, ...approved });
+    journal(out, { event: 'cap_delta', k, phase, round: roundOf(state, phase), cap: roundCap(state, phase), old_plan_sha256: oldHash, new_plan_sha256: newHash, ...delta, ...(words ? { accepted: OWNER_RECS_AT_CAP } : {}) });
   }
+  if (words) journal(out, { event: 'unreviewed_at_cap', k, phases: capped, reason: OWNER_RECS_AT_CAP, decisions: [...incorporates, ...settle], old_plan_sha256: oldHash, new_plan_sha256: newHash });
   for (const p of quiet ? touched : []) {
     const ps = state.phases[p]!;
     (ps.rebound ??= []).push({ k, from: ps.snapshot!, to: newHash, decisions: incorporates, at });
@@ -196,20 +216,25 @@ export function reviseRun(o: ReviseOptions): ReviseResult {
   state.phase_order = order; state.required_phases = order;
   state.scope = { ...detected, ui: detected.ui || state.scope.ui, dx: detected.dx || state.scope.dx };
   if (reopen.length || added.length) state.status = 'running';
+  const inputFrom = state.plan_input !== file ? state.plan_input : undefined;
   state.plan_input = file; state.plan_source = path.join(out, `plan-source.v${k}.md`); state.plan_revision = k;
   delete state.plan_reality;
   const settled = [...settleAmendments(state, incorporates, 'incorporated', at, { old_plan_sha256: oldHash, new_plan_sha256: newHash }), ...settleAmendments(state, withdraw, 'withdrawn', at, { by: 'owner' }),
     ...settleAmendments(state, settle, 'settled', at, { plan_sha256: evidence?.plan_sha256 }).map(r => ({ ...r, changes: evidence!.changes[r.decision as string] })),
-    ...(quiet ? [{ event: 'applied_without_rereview', k, decisions: incorporates, severities: Object.fromEntries(severities), phases: touched, old_plan_sha256: oldHash, new_plan_sha256: newHash }] : [])];
+    ...(quiet ? [{ event: 'applied_without_rereview', ...(state.lean ? { lean: true } : {}), k, decisions: incorporates, severities: Object.fromEntries(severities), phases: touched, old_plan_sha256: oldHash, new_plan_sha256: newHash }] : [])];
   if (amending) state.status = pendingAmendments(state).length ? 'amend_pending' : state.phase_order.some(p => !state.phases[p]?.closed_at) ? 'running' : pendingDeltas(state).length ? 'gate_pending' : 'complete';
   // A quiet revise that ends at gate_pending still has an earlier capped delta waiting: the owner gets a new gate for it.
   const regate = (capped.length > 0 || quiet) && state.status === 'gate_pending';
-  const committed = { event: 'plan_revised', k, plan: file, old_plan_sha256: oldHash, new_plan_sha256: newHash, source_file_sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex'), reopened: reopen, added, at_gate_rev: atGate ?? null };
+  const committed = { event: 'plan_revised', k, plan: file, old_plan_sha256: oldHash, new_plan_sha256: newHash, source_file_sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex'), reopened: reopen, added, at_gate_rev: atGate ?? null, ...(inputFrom ? { plan_input_from: inputFrom } : {}) };
   fs.writeFileSync(path.join(staging, FILES.run), JSON.stringify({ state, renames, committed, settled }, null, 2) + '\n');
   publish(state, staging, renames, committed, settled);
+  keepPlanFile(state.out, file);
   const lines = [`REVISED: plan=${newHash.slice(0, 12)} reopened=${reopen.join(',') || 'none'}${added.length ? ` added=${added.join(',')}` : ''}${capped.length ? ` capped=${capped.join(',')}` : ''}`,
-    ...(quiet ? [`APPLIED: ${incorporates.join(',')} without re-review (below High; plan +${delta.added} -${delta.removed} lines)`] : []), amendmentLine(state)];
-  for (const phase of capped) lines.push(`CAPPED: ${phase} used round ${roundOf(state, phase)} of ${roundCap(state, phase)}: not reopened; the gate asks the owner about the unreviewed delta (+${delta.added} -${delta.removed} lines)`);
+    ...(scaffoldedHeading ? [`SCAFFOLDED: added "${scaffoldedHeading}" (${state.scaffolded ? 'the run was scaffolded' : "the run's first plan had no section headings"}; copy at ${state.plan_source}; ${file} unchanged)`] : []),
+    ...(inputFrom ? [`PLAN_INPUT: ${inputFrom} -> ${file} (drift checks and later revises read ${file}; pass --plan ${inputFrom} to go back)`] : []),
+    ...(quiet ? [`APPLIED: ${incorporates.join(',')} without re-review (${state.lean ? 'lean run: one gate revision' : 'below High'}; plan +${delta.added} -${delta.removed} lines)`] : []), amendmentLine(state)];
+  for (const phase of capped) lines.push(`CAPPED: ${phase} used round ${roundOf(state, phase)} of ${roundCap(state, phase)}: not reopened; ${words ? 'the owner already approved this delta (UNREVIEWED below)' : 'the gate asks the owner about the unreviewed delta'} (+${delta.added} -${delta.removed} lines)`);
+  if (words) lines.push(unreviewedLine(state, k));
   if (regate) {
     lines.push(...approveOrRegate(state, at));
     writeState(state);
@@ -254,4 +279,24 @@ export function recoverRevise(out: string): string[] {
   const state = readState(out);
   publish(state, staging, stage.renames, { ...stage.committed, recovered: true }, stage.settled);
   return [`REVISE_RECOVERED: v${intent.k} completed (reopened=${(stage.committed.reopened as string[]).join(',') || 'none'})`];
+}
+
+export interface RuleOptions { revision?: number; by?: string; reason?: string; ownerRef?: string }
+
+/** `gstack-autoplan rule`: a Captain's (or the owner's) ruling on an unreviewed revision, closing the open note as /ship's ruled notes do after round two. */
+export function ruleUnreviewed(state: RunState, o: RuleOptions): string[] {
+  const ds = o.revision === undefined ? undefined : unreviewedRevisions(state).get(o.revision);
+  if (!ds) throw new RunError('ARTIFACT_SCHEMA', `--revision ${o.revision ?? '<k>'} names no revision accepted unreviewed at the round cap (unreviewed: ${[...unreviewedRevisions(state).keys()].map(k => `v${k}`).join(', ') || 'none'})`, 3);
+  const by = o.by?.trim();
+  if (!by || by.startsWith('--') || isGstackActor(by)) throw new RunError('ANSWER_BY_REQUIRED', 'rule records who ruled: pass --by <the Captain or owner> (gstack cannot rule on its own note)', 3);
+  if (!o.reason?.trim() || o.reason.trim().startsWith('--')) throw new RunError('ARTIFACT_SCHEMA', 'rule needs --reason "<why the unreviewed revision stands>"', 3);
+  if (o.ownerRef !== undefined && !OWNER_REF.test(o.ownerRef)) throw new RunError('ARTIFACT_SCHEMA', `--owner-ref must be ${OWNER_REF_SHAPE}`, 3);
+  if (by.startsWith('agent:') && !o.ownerRef) throw new RunError('ANSWER_BY_REQUIRED', `${by} is an agent: an agent rules only by relaying the Captain's or owner's ruling, with --owner-ref ${OWNER_REF_SHAPE}`, 3);
+  const journaled = readJournal(state.out).filter(e => e.event === 'unreviewed_ruled' && e.k === o.revision).at(-1);
+  const ruled = ds.find(d => d.ruling)?.ruling ?? (journaled && { by: journaled.by, reason: journaled.reason, ...(journaled.owner_ref ? { owner_ref: journaled.owner_ref } : {}), at: journaled.at });
+  if (ruled && (ruled.by !== by || ruled.reason !== o.reason.trim() || ruled.owner_ref !== o.ownerRef)) throw new RunError('ARTIFACT_SCHEMA', `revise v${o.revision} is already ruled by ${ruled.by} (${ruled.at}); a ruling stands once recorded`, 3);
+  const ruling = ruled ?? { by, reason: o.reason.trim(), ...(o.ownerRef ? { owner_ref: o.ownerRef } : {}), at: now() };
+  for (const d of ds) d.ruling = ruling;
+  if (!journaled) journal(state.out, { event: 'unreviewed_ruled', k: o.revision, phases: ds.map(d => d.phase), ...ruling });
+  return [unreviewedLine(state, o.revision!)];
 }

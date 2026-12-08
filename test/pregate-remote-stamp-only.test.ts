@@ -35,7 +35,7 @@ const STAMP_FILES = [
   { path: 'CHANGELOG.md', rule: 'changelog-heading' }, { path: 'README.md', rule: 'stamp_files' }, { path: 'VERSION', rule: 'version-file' },
   { path: 'package.json', rule: 'manifest-version' }, { path: 'plugin.json', rule: 'stamp_files' },
 ];
-const ANCHOR = '(PREGATE_RECEIPT_INVALID; https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#pregate-receipt-invalid)';
+const ANCHOR = '(PREGATE_RECEIPT_INVALID; https://github.com/garrytan/gstack/blob/main/crew/docs/troubleshooting.md#pregate-receipt-invalid)';
 
 /** A gated repo with a stamp rule on main: the feature branch's real change is committed as the gated head G. */
 function gatedRepo(): { repo: FixtureRepo; gated: string; gatedTree: string } {
@@ -64,10 +64,10 @@ function stamp(repo: FixtureRepo): string {
 }
 
 /** pregate.json for the current head on a 4-core machine: the test tier is the remote_gate obligation, uncleared. */
-async function pregateAt(repo: FixtureRepo) {
+async function pregateAt(repo: FixtureRepo, stage: 'tests' | 'all' = 'tests') {
   const loaded = buildContext({ repoRoot: repo.work, base: 'main', policyFrom: 'base', allowRepoCommands: true, env: { ...process.env, ...repo.env }, progress: () => {}, cores: 4, testBackend: 'local' });
   if (!('ctx' in loaded)) throw new Error('fixture context refused');
-  const file = await runPregate(loaded.ctx, { stage: 'tests' });
+  const file = await runPregate(loaded.ctx, { stage });
   expect(file.requires_remote).toEqual([expect.objectContaining({ lane: LANE, receipt: null })]);
   fs.mkdirSync(path.join(repo.work, '.gstack/tmp'), { recursive: true });
   fs.writeFileSync(path.join(repo.work, PREGATE_FILE), JSON.stringify(file));
@@ -87,7 +87,7 @@ describe.skipIf(process.platform === 'win32')('clear --receipt accepts a stamp-o
   test('a receipt for the gated tree clears the stamped head; the substitution names the trees, the policy and every file with its rule, and verify passes', async () => {
     const { repo, gated, gatedTree } = gatedRepo();
     const head = stamp(repo);
-    const file = await pregateAt(repo);
+    const file = await pregateAt(repo, 'all');
     expect(file.tree).toBe(repo.git('rev-parse', `${head}^{tree}`));
     expect(file.tree).not.toBe(gatedTree);
     const r = clear(repo, ['--receipt', receiptFile(repo, gatedTree)]);
@@ -207,7 +207,7 @@ describe.skipIf(process.platform === 'win32')('clear --receipt accepts a stamp-o
   test('a same-tree receipt after a substituted clear drops the recorded substitution', async () => {
     const { repo, gatedTree } = gatedRepo();
     stamp(repo);
-    const file = await pregateAt(repo);
+    const file = await pregateAt(repo, 'all');
     expect(clear(repo, ['--receipt', receiptFile(repo, gatedTree)]).status).toBe(EXIT.ok);
     expect(pregateJson(repo).requires_remote[0].substitution).toBeDefined();
     expect(clear(repo, ['--receipt', receiptFile(repo, file.tree)]).status).toBe(EXIT.ok);
@@ -288,5 +288,30 @@ describe.skipIf(process.platform === 'win32')('clear --receipt accepts a stamp-o
     expect(broken.err).toContain('is invalid (');
     expect(broken.err).toContain('fix: fix the policy on the base branch (gstack-ship-policy validate)');
     expect(pregateJson(repo).requires_remote[0].receipt).toBeNull();
+  }, 120_000);
+});
+
+// /ship docs audit (GSTA-154 PR A): clear's substitution and gstack-tree-receipt share one classifier, fragment fold included.
+describe.skipIf(process.platform === 'win32')('clear --receipt under changelog_fragments', () => {
+  // Value: protects=a receipt for the fragment head clears the stamped head when the stamp is exactly the fold; fails_when=clear treats the fold as a change and forces a second remote gate, or accepts a fold that dropped the text; why_new=every other case uses [Unreleased]; seam=none; no_claim=restamp's own fold (its tests)
+  test('the fold of a deleted fragment is a stamp; a fold that changed the text is not', () => {
+    const repo = makeFixtureRepo({
+      pregate: { ...BASE_PREGATE, remote_gate: GATE },
+      baseFiles: { '.gstack/ship-policy.json': JSON.stringify({ ...POLICY, changelog_fragments: { dir: 'changelog.d' }, min_gstack_version: '1.91.336.0' }, null, 2) + '\n', VERSION: '1.0.0\n', 'CHANGELOG.md': '# Changelog\n\n## [1.0.0] - 2026-10-01\n\n- base\n' },
+    });
+    repos.push(repo);
+    repo.git('checkout', '-q', 'feature');
+    repo.git('merge', '-q', '--ff-only', 'main');
+    const gated = commit(repo, { 'lib/util.js': 'exports.add = (a, b) => a + b;\n', 'changelog.d/add.md': '- add\n' }, 'change with a fragment');
+    const gatedTree = repo.git('rev-parse', `${gated}^{tree}`);
+    const stampTo = (entry: string) => {
+      repo.git('checkout', '-q', '--detach', gated);
+      fs.rmSync(path.join(repo.work, 'changelog.d', 'add.md'));
+      return repo.git('rev-parse', `${commit(repo, { VERSION: '1.0.1\n', 'CHANGELOG.md': `# Changelog\n\n## [1.0.1] - 2026-10-29\n\n${entry}\n## [1.0.0] - 2026-10-01\n\n- base\n` }, 'v1.0.1 stamp')}^{tree}`);
+    };
+    const ok = substituteStampOnlyTree(repo.work, 'main', gatedTree, stampTo('- add\n'));
+    expect('substitution' in ok && ok.substitution.files).toEqual(expect.arrayContaining([{ path: 'CHANGELOG.md', rule: 'changelog-fragments' }, { path: 'changelog.d/add.md', rule: 'changelog_fragments' }]));
+    const edited = substituteStampOnlyTree(repo.work, 'main', gatedTree, stampTo('- add, reworded\n'));
+    expect('problem' in edited && edited.problem).toContain('changelog.d/add.md (changelog_fragments: deleted without its text folded');
   }, 120_000);
 });

@@ -46,8 +46,10 @@ function fixture() {
   put(path.join(install, 'ship/checklist.md'), 'checkout checklist\n');
   put(path.join(render, 'ship/SKILL.md'), '---\nname: ship\ndescription: t\n---\n# ship rendered');
   put(path.join(render, 'ship/sections/adversarial.md'), `body\n${SAVE_BLOCK}\n`);
+  // A render record from a gstack that names ship gstack-ship: an older render is never served for it (#4775).
+  put(`${render}.overlay`, 'overlay=claude\nversion=1.0.0.0\nrender=user\nnames=2\n');
   fs.mkdirSync(skills, { recursive: true });
-  return { install, render, skills, dst: path.join(skills, 'ship') };
+  return { install, render, skills, dst: path.join(skills, 'gstack-ship') };
 }
 
 function runSetupHelper(src: string, dst: string, render?: string) {
@@ -77,7 +79,7 @@ describe('installed skills serve rendered sections (F5, #2706)', () => {
   test('gstack-relink (the gbrain-refresh path) serves the render, and the checkout again once the render is gone', () => {
     const fx = fixture();
     fs.mkdirSync(path.join(fx.install, 'bin'), { recursive: true });
-    for (const f of ['gstack-relink', 'gstack-config', 'gstack-state-root.sh', 'gstack-install-registry.sh', 'gstack-patch-names']) {
+    for (const f of ['gstack-relink', 'gstack-config', 'gstack-state-root.sh', 'gstack-install-registry.sh', 'gstack-patch-names', 'gstack-skill-name.sh']) {
       fs.copyFileSync(path.join(BIN, f), path.join(fx.install, 'bin', f));
       fs.chmodSync(path.join(fx.install, 'bin', f), 0o755);
     }
@@ -106,7 +108,7 @@ describe('installed skills serve rendered sections (F5, #2706)', () => {
   test('a sections/ directory the user owns is left alone by relink', () => {
     const fx = fixture();
     fs.mkdirSync(path.join(fx.install, 'bin'), { recursive: true });
-    for (const f of ['gstack-relink', 'gstack-config', 'gstack-state-root.sh', 'gstack-install-registry.sh', 'gstack-patch-names']) {
+    for (const f of ['gstack-relink', 'gstack-config', 'gstack-state-root.sh', 'gstack-install-registry.sh', 'gstack-patch-names', 'gstack-skill-name.sh']) {
       fs.copyFileSync(path.join(BIN, f), path.join(fx.install, 'bin', f));
       fs.chmodSync(path.join(fx.install, 'bin', f), 0o755);
     }

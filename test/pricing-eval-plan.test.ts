@@ -13,9 +13,11 @@ import { EXCLUDED_BILLING_CATEGORIES, PRICING, estimateCostUsd, hasPricing, pric
 import * as helperPricing from './helpers/pricing';
 import {
   PREREG_SECTIONS, checkPrereg, dryRun, formatEvalCalls, parseEvalCalls, pilotReport, preregTemplate, renderArms, renderDryRun, renderPilotReport, renderSpendTable,
-  resolveArms, settlePilot, startPilot,
+  resolveArms, settlePilot, startPilot, estimateTokens, REASONING_OUTPUT_FLOOR, isSmallTierModel,
 } from '../lib/eval-plan';
 import { capyHost, type CapyHost } from './helpers/capy-host';
+import { modelsMain } from '../lib/model-policy-cli';
+import { describeSelection, type ModelSelection } from '../lib/model-policy';
 
 const dirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-eval-plan-')); dirs.push(d); return d; };
@@ -39,7 +41,23 @@ describe('lib/pricing', () => {
   });
 
   test('the default eval-arms tier (smart) is priced out of the box', () => {
-    for (const model of ['claude-opus-5-5', 'gpt-6.1-sol']) expect(hasPricing(model)).toBe(true);
+    for (const model of ['claude-opus-5-5', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra']) expect(hasPricing(model)).toBe(true);
+  });
+
+  test('claude-haiku-5-5, gpt-6-luna, gemini-4-argon, gemini-4-neon, gemini-4-carbon and third-family calibration models are priced', () => {
+    for (const model of [
+      'claude-haiku-5-5', 'anthropic/claude-haiku-5-5', 'gpt-6-luna', 'openai/gpt-6-luna',
+      'gemini-4-argon', 'gemini-4-neon', 'google/gemini-4-neon', 'gemini-4-carbon', 'google/gemini-4-carbon',
+      'grok-4.7', 'xai/grok-4.7', 'deepseek-v4-pro', 'deepseek/deepseek-v4-pro', 'muse-spark-1.3', 'meta/muse-spark-1.3',
+    ]) expect(hasPricing(model), model).toBe(true);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000 }, 'claude-haiku-5-5')).toBe(0.6);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000 }, 'gemini-4-argon')).toBe(24);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000, cached: 1_000_000 }, 'gemini-4-neon')).toBe(18.15);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000, cached: 1_000_000 }, 'google/gemini-4-neon')).toBe(18.15);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000, cached: 1_000_000 }, 'google/gemini-4-carbon')).toBe(24.2);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000, cached: 1_000_000 }, 'xai/grok-4.7')).toBe(8.5);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000, cached: 1_000_000 }, 'deepseek/deepseek-v4-pro')).toBe(5.324);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000, cached: 1_000_000 }, 'meta/muse-spark-1.3')).toBe(5.65);
   });
 });
 
@@ -50,7 +68,13 @@ describe('preregistration', () => {
     expect(check.missing).toEqual([]);
     expect(check.empty.length).toBe(PREREG_SECTIONS.length);
     expect(check.ok).toBe(false);
-    const filled = t.replace(/^(##\s+.+)$/gm, '$1\n- filled in');
+    expect(PREREG_SECTIONS).toContain('Comparison');
+    const filled = t.replace(/^(##\s+.+)$/gm, '$1\n- filled in').replace('## Comparison\n- filled in', '## Comparison\nstack: none\nwhy: one arm, no skill stack')
+      .replace('## Decisions\n- filled in', '## Decisions\nif the bar is met: run the full set\nif the bar is missed: stop and fix the scorer')
+      .replace('## Scoring\n- filled in', '## Scoring\njudge: none')
+      .replace('## Pilot\n- filled in', '## Pilot\nshare: 10%\ncounted: no\nran: shown in each arm\'s outputs\nsupply: three rows per arm\nunits: every task type\nseed: 7')
+      .replace('## Cost\n- filled in', '## Cost\npaid: $200\nmeter: $0\nledger: the private spend ledger')
+      .replace('## Held-out exposure\n- filled in', '## Held-out exposure\nanswers: other git refs and build caches checked\ngrader: none, the scorer runs no git');
     expect(checkPrereg(filled)).toMatchObject({ ok: true, missing: [], empty: [] });
     expect(checkPrereg('# nothing here\n').missing).toEqual([...PREREG_SECTIONS]);
   });
@@ -66,6 +90,56 @@ describe('arms', () => {
     const unpriced = resolveArms({ cwd: d, explicit: ['gpt-6-astra', 'made-up-model'] });
     expect(unpriced.errors.map(e => e.code)).toEqual(['EVAL_PRICE_MISSING']);
     expect(renderArms(unpriced, { input: 1000, output: 1000 })).toContain('price=MISSING');
+    const added = resolveArms({ cwd: d, explicit: ['claude-haiku-5-5', 'gpt-6-luna', 'gemini-4-argon'] });
+    expect(added.errors).toEqual([]);
+  });
+
+  test('a policy document naming a newly priced model yields that arm while skipping read-only audit models', () => {
+    const d = tmp();
+    const doc = path.join(d, 'MODELS.md');
+    fs.writeFileSync(doc, '- cheap arm: claude-haiku-5-5\n- strong arm: claude-opus-5-5\n- audit only: gemini-4-carbon\n');
+    const r = resolveArms({ cwd: d, policyDoc: doc, modelsCli: () => ({ code: 1, stdout: '' }) });
+    expect(r.errors).toEqual([]);
+    expect(r.arms.map(a => a.model).sort()).toEqual(['claude-haiku-5-5', 'claude-opus-5-5']);
+    expect(hasPricing('gemini-4-carbon')).toBe(true);
+  });
+
+  test('eval_arm: false models (gemini-4-carbon) are refused across explicit arms, dryRun, and startPilot while remaining priceable for calibration/priceGate', () => {
+    const d = tmp();
+    expect(hasPricing('google/gemini-4-carbon')).toBe(true);
+    expect(estimateCostUsd({ input: 1_000_000, output: 1_000_000 }, 'google/gemini-4-carbon')).toBe(24);
+    for (const bad of ['gemini-4-carbon', 'google/gemini-4-carbon', 'gemini-4-carbon#no-gstack']) {
+      const explicit = resolveArms({ cwd: d, explicit: ['claude-opus-5-5', bad] });
+      expect(explicit.errors.map(e => e.code)).toEqual(['EVAL_MODEL_DENIED']);
+      expect(explicit.errors[0]!.message).toContain(bad);
+    }
+    const viaPolicy = resolveArms({
+      cwd: d,
+      modelsCli: () => ({ code: 0, stdout: JSON.stringify({ selections: [{ provider: 'google', requestedModel: 'gemini-4-carbon', status: 'selected', tier: 'frontier' }] }) }),
+    });
+    expect(viaPolicy.errors.map(e => e.code)).toEqual(['EVAL_MODEL_DENIED']);
+    const rows = path.join(d, 'rows.jsonl');
+    fs.writeFileSync(rows, JSON.stringify({ prompt: 'hello world' }) + '\n');
+    const retry = path.join(d, 'retry.txt');
+    fs.writeFileSync(retry, 'retry\n');
+    const dry = dryRun({ input: rows, arms: ['claude-opus-5-5', 'google/gemini-4-carbon'], retryPrompt: retry });
+    expect(dry.pass).toBe(false);
+    expect(dry.checks.price_table.ok).toBe(true);
+    expect(dry.checks.eval_arms).toEqual({ ok: false, disallowed: ['google/gemini-4-carbon'] });
+    expect(renderDryRun(dry)).toContain('CHECK: eval-arms refused google/gemini-4-carbon');
+    const dryCli = spawnSync(BIN, ['dry-run', '--input', rows, '--arms', 'google/gemini-4-carbon', '--retry-prompt', retry], { cwd: d, encoding: 'utf8', timeout: 30_000 });
+    expect(dryCli.status).toBe(1);
+    expect(dryCli.stderr).toContain('(EVAL_MODEL_DENIED)');
+    const okDry = path.join(d, 'ok-dry.json');
+    fs.writeFileSync(okDry, JSON.stringify(dryRun({ input: rows, arms: ['claude-opus-5-5'], retryPrompt: retry })));
+    const pilotDir = path.join(d, 'pilot-carbon');
+    const pilot = startPilot({ out: pilotDir, cap: 10, n: 1, arms: ['google/gemini-4-carbon'], dryRun: okDry });
+    expect(pilot.error?.code).toBe('EVAL_MODEL_DENIED');
+    expect(fs.existsSync(pilotDir)).toBe(false);
+    const pilotCli = spawnSync(BIN, ['pilot', 'start', '--out', pilotDir, '--cap', '10', '--arms', 'google/gemini-4-carbon', '--dry-run', okDry], { cwd: d, encoding: 'utf8', timeout: 30_000 });
+    expect(pilotCli.status).toBe(3);
+    expect(pilotCli.stderr).toContain('(EVAL_MODEL_DENIED)');
+    expect(fs.existsSync(pilotDir)).toBe(false);
   });
 
   test('the eval-arms role is read through the models CLI seam, never the network', () => {
@@ -85,6 +159,36 @@ describe('arms', () => {
     ]);
     const none = resolveArms({ cwd: d, modelsCli: () => ({ code: 1, stdout: '' }) });
     expect(none.errors.map(e => e.code)).toEqual(['EVAL_ARMS_UNRESOLVED']);
+  });
+
+  test('default unconfigured eval-arms resolution selects Opus 5.5 and Gemini 4 Neon while preserving explicit OpenAI pins', () => {
+    const host = capyHost();
+    try {
+      const r = resolveArms({ cwd: host.base, env: host.env });
+      expect(r.errors).toEqual([]);
+      expect(r.source).toBe('policy:eval-arms');
+      expect(r.arms.map(a => [a.model, a.provider, a.priced])).toEqual([
+        ['claude-opus-5-5', 'anthropic', true],
+        ['gemini-4-neon', 'google', true],
+      ]);
+      const raw = modelsMain(['resolve', '--role', 'eval-arms', '--json'], host.env, process.platform, host.base);
+      expect(raw.code).toBe(0);
+      const parsed = JSON.parse(raw.stdout) as { selections: ModelSelection[]; catalog: { entries: Array<{ provider: string }> } };
+      expect(parsed.selections.map(s => describeSelection(s))).toEqual([
+        expect.stringContaining('eval-arms via anthropic: claude-opus-5-5'),
+        expect.stringContaining('eval-arms via google: gemini-4-neon'),
+      ]);
+      expect(parsed.selections[1]).toMatchObject({ provider: 'google', catalog: null, source: { kind: 'eval-default' } });
+      expect(parsed.catalog.entries.some(e => e.provider === 'google')).toBe(false);
+      const cfgDir = path.join(host.env.GSTACK_STATE_ROOT!); fs.mkdirSync(cfgDir, { recursive: true });
+      fs.writeFileSync(path.join(cfgDir, 'config.yaml'), 'model_smart_openai: gpt-6.2-sol\n');
+      const pinned = resolveArms({ cwd: host.base, env: host.env });
+      expect(pinned.errors).toEqual([]);
+      expect(pinned.arms.map(a => [a.model, a.provider])).toEqual([
+        ['claude-opus-5-5', 'anthropic'],
+        ['gpt-6.2-sol', 'openai'],
+      ]);
+    } finally { host.cleanup(); }
   });
 });
 
@@ -108,6 +212,54 @@ describe('dry run', () => {
     expect(dryRun({ input: rows, arms: ['gpt-6-astra'] }).checks.retry_prompt.ok).toBe(false);
     expect(dryRun({ input: rows, arms: ['gpt-6-astra'], retryPrompt: retry, outputBudget: 100 }).checks.output_budget.ok).toBe(false);
     expect(dryRun({ input: rows, arms: ['made-up'], retryPrompt: retry }).checks.price_table.missing).toEqual(['made-up']);
+  });
+
+  test('R54: refuses a Haiku- or Sonnet-only plan unless it names a tier question, warns on a mix, and re-costs on frontier prices', () => {
+    const d = tmp();
+    const rows = path.join(d, 'rows.jsonl');
+    fs.writeFileSync(rows, [JSON.stringify({ prompt: 'hello world' }), JSON.stringify({ prompt: 'second row' })].join('\n') + '\n');
+    const retry = path.join(d, 'retry.txt'); fs.writeFileSync(retry, 'retry\n');
+    const small = dryRun({ input: rows, arms: ['claude-haiku-5-5', 'claude-sonnet-5-5#no-gstack'], retryPrompt: retry });
+    expect(small.pass).toBe(false);
+    expect(small.checks.frontier).toMatchObject({ ok: false, small_tier: ['claude-haiku-5-5', 'claude-sonnet-5-5#no-gstack'], tier_question: null });
+    const avgIn = Math.ceil((estimateTokens('hello world') + estimateTokens('second row')) / 2);
+    expect(small.checks.frontier.recost_usd['claude-opus-5-5']).toBe(2 * 2 * estimateCostUsd({ input: avgIn, output: REASONING_OUTPUT_FLOOR }, 'claude-opus-5-5'));
+    expect(small.checks.frontier.recost_usd['gemini-4-neon']).toBe(2 * 2 * estimateCostUsd({ input: avgIn, output: REASONING_OUTPUT_FLOOR }, 'gemini-4-neon'));
+    expect(small.checks.frontier.recost_usd['gemini-4-neon']).toBeGreaterThan(0);
+    expect(small.checks.frontier.recost_usd['gpt-6.2-sol']).toBeUndefined();
+    expect(renderDryRun(small)).toContain('CHECK: frontier refused');
+    const asked = dryRun({ input: rows, arms: ['claude-haiku-5-5'], retryPrompt: retry, tierQuestion: 'does the diet hold on Haiku' });
+    expect(asked.pass).toBe(true);
+    expect(renderDryRun(asked)).toContain('CHECK: frontier ok (tier question');
+    const mixed = dryRun({ input: rows, arms: ['claude-opus-5-5', 'claude-sonnet-5-5'], retryPrompt: retry });
+    expect(mixed.pass).toBe(true);
+    expect(renderDryRun(mixed)).toContain('CHECK: frontier warn');
+    const frontier = dryRun({ input: rows, arms: ['claude-opus-5-5', 'gemini-4-neon#no-gstack'], retryPrompt: retry });
+    expect(frontier.checks.frontier).toMatchObject({ ok: true, small_tier: [] });
+    expect(renderDryRun(frontier)).not.toContain('CHECK: frontier');
+    expect(['claude-opus-5-5', 'gemini-4-neon', 'gpt-6.2-sol', 'gpt-6-luna', 'gemini-3.8-flash'].some(isSmallTierModel)).toBe(false);
+    const dryFile = (name: string, r: unknown) => { const f = path.join(d, name); fs.writeFileSync(f, JSON.stringify(r)); return f; };
+    const swapped = startPilot({ out: path.join(d, 'swapped'), cap: 5, n: 1, arms: ['claude-haiku-5-5'], dryRun: dryFile('frontier.json', frontier) });
+    expect(swapped.error?.code).toBe('EVAL_DRY_RUN_FAILED');
+    expect(fs.existsSync(path.join(d, 'swapped'))).toBe(false);
+    expect(startPilot({ out: path.join(d, 'asked'), cap: 5, n: 1, arms: ['claude-haiku-5-5'], dryRun: dryFile('asked.json', asked) }).error).toBeUndefined();
+    expect(startPilot({ out: path.join(d, 'mixed'), cap: 5, n: 1, arms: ['claude-opus-5-5', 'claude-sonnet-5-5'], dryRun: dryFile('frontier2.json', frontier) }).error).toBeUndefined();
+  });
+
+  test('R54 CLI: --tier-question refuses another flag as its answer', () => {
+    const host = capyHost();
+    try {
+      const rows = path.join(host.base, 'rows.jsonl'); fs.writeFileSync(rows, JSON.stringify({ prompt: 'hello world' }) + '\n');
+      const retry = path.join(host.base, 'retry.txt'); fs.writeFileSync(retry, 'retry\n');
+      const run = (...extra: string[]) => spawnSync(BIN, ['dry-run', '--input', rows, '--arms', 'claude-haiku-5-5', '--retry-prompt', retry, ...extra], { cwd: host.base, env: host.env, encoding: 'utf8', timeout: 30_000 });
+      const flagAnswer = run('--tier-question', '--json');
+      expect(flagAnswer.status).not.toBe(0);
+      expect(flagAnswer.stderr).toContain('--tier-question needs the question');
+      const refused = run();
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toContain('R54');
+      expect(run('--tier-question', 'does the diet hold on Haiku').status).toBe(0);
+    } finally { host.cleanup(); }
   });
 });
 
@@ -157,6 +309,108 @@ describe('priced pilot', () => {
     const r = pilotReport(out, { total: 5 });
     expect(r.settled_unknown).toBe(1);
     expect(r.projection.verdict).toBe('unknown');
+  });
+
+  test('#3653: each arm is projected on its own, so arms at different prices that fit the cap are not told they exceed it', () => {
+    const d = tmp();
+    const out = path.join(d, 'mixed');
+    const s = startPilot({ out, cap: 2, n: 3, arms: ['gpt-6-astra', 'gpt-6-luna'], dryRun: passingDryRun(d) });
+    expect(s.error).toBeUndefined();
+    const usd: Record<string, number[]> = { 'gpt-6-astra': [0.001, 0.001, 0.001], 'gpt-6-luna': [0.10, 0.11, 0.12] };
+    for (const a of s.record.attempts) settlePilot(out, a.attempt, usd[a.model]![a.row - 1]!);
+    const r = pilotReport(out, { total: 10, workers: 1 });
+    expect(r.projection.projected_usd).toBeCloseTo(1.11, 6);
+    expect(r.projection.band_usd![0]).toBeCloseTo(1.11 - 4.303 * 0.01 / Math.sqrt(3) * 10, 4);
+    expect(r.projection.band_usd![1]).toBeCloseTo(1.11 + 4.303 * 0.01 / Math.sqrt(3) * 10, 4);
+    expect(r.projection.verdict).toBe('within');
+    expect(r.projection.arms.map(a => [a.arm, a.n])).toEqual([['gpt-6-astra', 3], ['gpt-6-luna', 3]]);
+    expect(renderPilotReport(r)).toContain('PILOT_ARM: arm=gpt-6-luna n=3 per_item=$0.1100');
+  });
+
+  test('#3653: a priced arm mean is never multiplied across an arm settled unknown', () => {
+    const d = tmp();
+    const out = path.join(d, 'partial');
+    const s = startPilot({ out, cap: 10, n: 3, arms: ['gpt-6-astra', 'gpt-6-luna'], dryRun: passingDryRun(d) });
+    for (const a of s.record.attempts) settlePilot(out, a.attempt, a.model === 'gpt-6-astra' ? 0.0003 : 'unknown');
+    const r = pilotReport(out, { total: 400 });
+    expect(r.projection.projected_usd).toBeCloseTo(0.12, 6);
+    expect(r.projection.verdict).toBe('unknown');
+    expect(r.settled_unknown).toBe(3);
+    const text = renderPilotReport(r);
+    expect(text).toContain('known_arms=1/2');
+    expect(text).toContain('--seat-metered');
+  });
+
+  test('#3653: a declared seat-metered arm holds none of the cap, stays out of the verdict and gets its own line', () => {
+    const d = tmp();
+    const dry = passingDryRun(d);
+    const est = startPilot({ out: path.join(d, 'probe'), cap: 100, n: 1, arms: ['gpt-6-astra', 'gpt-6-luna'], dryRun: dry }).record.attempts;
+    const astra = est.find(a => a.model === 'gpt-6-astra')!.estimate_usd, mini = est.find(a => a.model === 'gpt-6-luna')!.estimate_usd;
+    const cap = Number((3 * mini + 2 * astra).toFixed(4));
+    expect(startPilot({ out: path.join(d, 'undeclared'), cap, n: 3, arms: ['gpt-6-luna', 'gpt-6-astra'], dryRun: dry }).error?.code).toBe('EVAL_BUDGET_EXHAUSTED');
+    const out = path.join(d, 'seat');
+    const s = startPilot({ out, cap, n: 3, arms: ['gpt-6-luna', 'gpt-6-astra'], seatMetered: ['gpt-6-astra'], dryRun: dry });
+    expect(s.error).toBeUndefined();
+    expect(s.record.seat_metered).toEqual(['gpt-6-astra']);
+    expect(s.record.attempts.filter(a => a.model === 'gpt-6-astra').map(a => a.estimate_usd)).toEqual([0, 0, 0]);
+    for (const a of s.record.attempts) settlePilot(out, a.attempt, a.model === 'gpt-6-astra' ? 'unknown' : 0.0003);
+    const r = pilotReport(out, { total: 400, workers: 3 });
+    expect(r.settled_unknown).toBe(0);
+    expect(r.spend.summary.unknown_usd).toBe(0);
+    expect(r.spend.max_estimate_usd).toBeCloseTo(mini, 6);
+    expect(r.projection.projected_usd).toBeCloseTo(0.12, 6);
+    expect(r.projection.verdict).toBe('within');
+    expect(r.seat_metered).toEqual([{ arm: 'gpt-6-astra', calls: 3, settled: 3 }]);
+    expect(renderPilotReport(r)).toContain('PILOT_SEAT_METERED: arm=gpt-6-astra calls=3 settled=3');
+  });
+
+  test('#3653: a charge on a seat-metered attempt still counts as spent; the declaration names listed arms and is fixed for its --out', () => {
+    const d = tmp();
+    const dry = passingDryRun(d);
+    const out = path.join(d, 'seat');
+    const s = startPilot({ out, cap: 10, n: 1, arms: ['gpt-6-astra'], seatMetered: ['gpt-6-astra'], dryRun: dry });
+    settlePilot(out, s.record.attempts[0]!.attempt, 0.05);
+    const charged = pilotReport(out, { total: 1000 });
+    expect(charged.spend.summary.spent_usd).toBeCloseTo(0.05, 6);
+    expect(charged.seat_metered).toEqual([]);
+    expect(charged.projection.arms.map(a => [a.arm, a.n])).toEqual([['gpt-6-astra', 1]]);
+    expect(charged.projection.verdict).toBe('unknown');
+    expect(() => startPilot({ out: path.join(d, 'stray'), cap: 10, n: 1, arms: ['gpt-6-astra'], seatMetered: ['gpt-6-luna'], dryRun: dry })).toThrow('--seat-metered');
+    const switched = path.join(d, 'switched');
+    startPilot({ out: switched, cap: 1, n: 3, arms: ['gpt-6-astra'], seatMetered: ['gpt-6-astra'], dryRun: dry });
+    expect(() => startPilot({ out: switched, cap: 1, n: 3, arms: ['gpt-6-astra'], dryRun: dry })).toThrow('needs a new --out');
+    expect(JSON.parse(fs.readFileSync(path.join(switched, 'pilot.json'), 'utf8')).seat_metered).toEqual(['gpt-6-astra']);
+  });
+
+  test('#3653: an all-seat-metered pilot spends nothing and fits; one priced attempt is not enough for a verdict', () => {
+    const d = tmp();
+    const dry = passingDryRun(d);
+    const seat = path.join(d, 'all-seat');
+    const s = startPilot({ out: seat, cap: 1, n: 3, arms: ['gpt-6-astra'], seatMetered: ['gpt-6-astra'], dryRun: dry });
+    for (const a of s.record.attempts) settlePilot(seat, a.attempt, 'unknown');
+    const all = pilotReport(seat, { total: 50 });
+    expect([all.projection.projected_usd, all.projection.verdict]).toEqual([0, 'within']);
+    expect(renderPilotReport(all)).toContain('known_arms=0/0');
+    const one = path.join(d, 'one');
+    settlePilot(one, startPilot({ out: one, cap: 10, n: 1, arms: ['gpt-6-astra'], dryRun: dry }).record.attempts[0]!.attempt, 0.1);
+    const r = pilotReport(one, { total: 50 });
+    expect([r.projection.band_usd, r.projection.verdict]).toEqual([null, 'unknown']);
+    expect(renderPilotReport(r)).toContain('settle at least 2 attempts per priced arm');
+  });
+
+  test('#3653: a seat-metered arm still needs a price row, as the dry run does', () => {
+    const d = tmp();
+    const s = startPilot({ out: path.join(d, 'seat'), cap: 1, n: 2, arms: ['gpt-6-luna', 'seat-only-model'], seatMetered: ['seat-only-model'], dryRun: passingDryRun(d) });
+    expect(s.error?.code).toBe('EVAL_PRICE_MISSING');
+  });
+
+  test('#3653: pilot start --seat-metered reaches the ledger through the CLI', () => {
+    const d = tmp();
+    const out = path.join(d, 'cli');
+    const r = spawnSync(BIN, ['pilot', 'start', '--out', out, '--cap', '10', '--arms', 'gpt-6-luna,gpt-6-astra', '--seat-metered', 'gpt-6-astra', '--dry-run', passingDryRun(d)], { cwd: d, encoding: 'utf8', timeout: 30_000 });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('PILOT_ATTEMPT: pilot-gpt-6-astra-1 model=gpt-6-astra estimate=$0.0000');
+    expect(JSON.parse(fs.readFileSync(path.join(out, 'pilot.json'), 'utf8')).seat_metered).toEqual(['gpt-6-astra']);
   });
 });
 
@@ -252,6 +506,32 @@ describe('price-gate: binding, pricing and the receipt (bin, simulated Capy host
       inputs: [{ path: 'rows.jsonl', sha256: rowsSha }], total_usd: 6.7, calls: 200, cap_usd: 20, unpriced_override: null,
     });
     expect(typeof receipt.gstack_revision).toBe('string');
+  });
+
+  test('Opus + Neon + Astra judge + recommended calibration labellers and panel models all pass price-gate', () => {
+    const { repo, head, rowsSha } = scratchRepo(host.env);
+    const gate = 'bun run eval:synopsis --questions 50 --arms opus,neon';
+    const rows = [
+      { purpose: 'answer', model: 'anthropic/claude-opus-5-5', calls: 100, in_tokens: 400_000, out_tokens: 200_000, max_out_tokens: 8_192, scope: 'full' as const },
+      { purpose: 'answer', model: 'google/gemini-4-neon', calls: 100, in_tokens: 400_000, out_tokens: 200_000, max_out_tokens: 8_192, scope: 'full' as const },
+      { purpose: 'judge', model: 'openai/gpt-6.2-astra', calls: 100, in_tokens: 300_000, out_tokens: 50_000, max_out_tokens: 2_048, scope: 'full' as const },
+      { purpose: 'calibrate', model: 'xai/grok-4.7', calls: 100, in_tokens: 100_000, out_tokens: 20_000, max_out_tokens: 2_048, scope: 'full' as const },
+      { purpose: 'calibrate', model: 'deepseek/deepseek-v4-pro', calls: 100, in_tokens: 100_000, out_tokens: 20_000, max_out_tokens: 2_048, scope: 'full' as const },
+      { purpose: 'calibrate', model: 'meta/muse-spark-1.3', calls: 100, in_tokens: 100_000, out_tokens: 20_000, max_out_tokens: 2_048, scope: 'full' as const },
+      { purpose: 'calibrate', model: 'google/gemini-4-carbon', calls: 100, in_tokens: 100_000, out_tokens: 20_000, max_out_tokens: 2_048, scope: 'full' as const },
+    ];
+    const file = writePlan(repo, { gate, head, inputs: [{ path: 'rows.jsonl', sha256: rowsSha }], preconditions: ['ANTHROPIC_API_KEY, GEMINI_API_KEY and OPENAI_API_KEY set at run time'], rows });
+    const out = path.join(host.base, 'receipts-neon');
+    const r = runGate(host, repo, ['--plan-file', file, '--gate', gate, '--cap-usd', '30', '--out', out]);
+    expect(r.err).toBe('');
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('GATE_CALLS: purpose=answer model=anthropic/claude-opus-5-5 calls=100 usd=5.6 reservation_usd=0.17984 scope=full');
+    expect(r.out).toContain('GATE_CALLS: purpose=answer model=google/gemini-4-neon calls=100 usd=4.2 reservation_usd=0.13488 scope=full');
+    expect(r.out).toContain('GATE_CALLS: purpose=judge model=openai/gpt-6.2-astra calls=100 usd=4.4 reservation_usd=0.10592 scope=full');
+    expect(r.out).toContain('GATE_CALLS: purpose=calibrate model=xai/grok-4.7');
+    expect(r.out).toContain('GATE_CALLS: purpose=calibrate model=deepseek/deepseek-v4-pro');
+    expect(r.out).toContain('GATE_CALLS: purpose=calibrate model=meta/muse-spark-1.3');
+    expect(r.out).toContain('GATE_CALLS: purpose=calibrate model=google/gemini-4-carbon');
   });
 
   test('--gate-file prices the gate command the agent wrote to a file, byte for byte as --gate does; empty, missing or both refuse', () => {

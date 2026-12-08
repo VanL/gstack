@@ -44,7 +44,7 @@ export const REVIEW_E2E_SECTIONS = [
   'Step 0: Detect platform and base branch',
   'Step 1: Check branch',
   'Step 2: Read the checklist',
-  'Step 2.5: Check for Greptile review comments',
+  'Step 2.5: Check for review bot comments',
   'Step 3: Get the diff',
   'Step 4: Critical pass (core review)',
   'Confidence Calibration',
@@ -59,7 +59,7 @@ export const REVIEW_ARMY_E2E_SECTIONS = [
   'Step 1: Check branch',
   'Step 1.5: Scope Drift Detection',
   'Step 2: Read the checklist',
-  'Step 2.5: Check for Greptile review comments',
+  'Step 2.5: Check for review bot comments',
   'Step 3: Get the diff',
   'Step 4: Critical pass (core review)',
   'Confidence Calibration',
@@ -101,7 +101,7 @@ export const CODEX_REVIEW_E2E_SECTIONS = [
 /** First/last H2 headings of an inline (tier 1) preamble block. extractSkillBody
  *  drops this range; a hoisted tier 2+ preamble is bounded by its pointer instead. */
 const SHARED_PREAMBLE_FIRST = ['Preamble (run first)', 'Preamble (after scope gate)'];
-const SHARED_PREAMBLE_LAST = 'Plan Status Footer';
+const SHARED_PREAMBLE_LAST = ['Plan Status Footer', 'Completion Status & Questions'];
 /** Preamble sections a hoisted SKILL.md keeps inline because they name the skill. */
 const INLINE_PREAMBLE = [...SHARED_PREAMBLE_FIRST, 'Question Tuning', 'Repo Ownership', 'Search Before Building', 'Telemetry (run last)'];
 
@@ -243,6 +243,13 @@ export function extractSkillSections(skillDir: string, sections: string[]): stri
  */
 export function extractSkillBody(skillDir: string): string {
   const { file, frontmatter, bodyLines, sections: all } = loadSkill(skillDir, true);
+  if (/^preamble-tier:\s*0$/m.test(frontmatter)) {
+    const body = bodyLines.join('\n').trimEnd();
+    if (!body.trim()) {
+      throw new Error(`skill-fixture: ${file} has no body content.`);
+    }
+    return [frontmatter, '', body, ''].join('\n');
+  }
   const boundary = (names: string[]): H2Section => {
     const matches = all.filter(section => names.includes(section.heading));
     const label = names.map(name => `"## ${name}"`).join(' or ');
@@ -258,13 +265,15 @@ export function extractSkillBody(skillDir: string): string {
     let end = pointer;
     while (end + 1 < all.length && (shared.has(all[end + 1].heading)
       || INLINE_PREAMBLE.some(name => all[end + 1].heading.startsWith(name)))) end++;
-    if (!all.slice(pointer, end + 1).some(section => section.heading === 'Telemetry (run last)')) {
-      throw new Error(`skill-fixture: no "## Telemetry (run last)" closes the preamble in ${file}.`);
+    if (!all.slice(pointer, end + 1).some(section =>
+      section.heading === 'Telemetry (run last)'
+      || SHARED_PREAMBLE_FIRST.includes(section.heading))) {
+      throw new Error(`skill-fixture: no preamble section closes the hoisted preamble in ${file}.`);
     }
     [first, last] = [all[pointer], all[end]];
   } else {
     first = boundary(SHARED_PREAMBLE_FIRST);
-    last = boundary([SHARED_PREAMBLE_LAST]);
+    last = boundary(SHARED_PREAMBLE_LAST);
   }
   if (first.start >= last.start) {
     throw new Error(`skill-fixture: "## ${last.heading}" precedes the preamble in ${file}.`);
@@ -315,4 +324,37 @@ export function extractDesignResearchContract(skill: string): string {
   return ['Run this readiness probe once before research:', probe, routing,
     'For each Aside research call, include this prelude before invoking `_aside_exec` with the requested query:',
     '```bash', prelude, '```'].join('\n\n');
+}
+
+/**
+ * /codex review E2E excerpt: the skeleton's intro and setup steps plus the
+ * review-mode section, skipping the Section index and STOP pointers whose
+ * install paths don't exist in a temp fixture. The fixture seeds no install, so
+ * every ~/.claude/skills/gstack/ path (bin/ helpers and lib/ scripts alike)
+ * points at this checkout, as review-design-lite does.
+ */
+export function extractCodexReviewExcerpt(root: string): string {
+  const full = fs.readFileSync(path.join(root, 'codex', 'SKILL.md'), 'utf-8');
+  const introStart = full.indexOf('# /codex — Multi-AI Second Opinion');
+  const introEnd = full.indexOf('## Section index', introStart);
+  const stepsStart = full.indexOf('## Step 0.4', introStart);
+  const stepsEnd = full.indexOf('> **STOP.**', stepsStart);
+  if (!(introStart > -1 && introEnd > introStart && stepsStart > introEnd && stepsEnd > stepsStart)) {
+    throw new Error('skill fixture: codex/SKILL.md review excerpt markers moved');
+  }
+  const reviewMode = fs.readFileSync(path.join(root, 'codex', 'sections', 'review-mode.md'), 'utf-8');
+  if (!reviewMode.includes('## Step 2A: Review Mode')) throw new Error('skill fixture: codex review-mode section missing');
+  return [full.slice(introStart, introEnd), full.slice(stepsStart, stepsEnd), reviewMode].join('\n')
+    .replaceAll('~/.claude/skills/gstack/', `${root}/`);
+}
+
+/**
+ * Every helper path in an excerpt that a fixture with no install cannot run: any path under an installed
+ * .claude/skills/gstack/ (a Capy machine or laptop may have one, a CI runner does not), and any gstack bin/ helper or
+ * lib/*.ts script that does not resolve to a file (bare bin/ and lib/ resolve under root).
+ */
+export function unresolvedBinRefs(excerpt: string, root: string): string[] {
+  const refs = new Set(excerpt.match(/[^\s`'"()=]*(?:\.claude\/skills\/gstack\/[^\s`'"()]*|\b(?:bin\/gstack-[\w.-]*\w|lib\/[\w./-]*\.ts)\b)/g) ?? []);
+  return [...refs].filter(ref => ref.includes('.claude/skills/gstack/')
+    || !fs.existsSync(/^(?:bin|lib)\//.test(ref) ? path.join(root, ref) : ref));
 }

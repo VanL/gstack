@@ -10,7 +10,7 @@ import * as path from 'node:path';
 export const ROOT = path.resolve(import.meta.dir, '..', '..');
 export const AUTOPLAN = path.join(ROOT, 'bin', 'gstack-autoplan');
 export const REVIEWER = path.join(ROOT, 'test', 'fixtures', 'multi-agent-wave', 'fixture-reviewer.ts');
-export const WAVE_PLAN = path.join(ROOT, 'docs', 'designs', 'MULTI_AGENT_WAVE_2026_10_10.md');
+export const WAVE_PLAN = path.join(ROOT, 'docs', 'archive', 'MULTI_AGENT_WAVE_2026_10_10.md');
 
 export const SMALL_PLAN = `# Retry backoff for the webhook worker
 
@@ -29,6 +29,8 @@ export function env(extra: Record<string, string> = {}): Record<string, string> 
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) out[k] = v;
   out.GSTACK_EPHEMERAL = '1';
+  // The run record's guard line follows the host (lib/autoplan-guard-status.ts); keep it the CI host's.
+  delete out.CLAUDECODE; delete out.GSTACK_ACTIVE_HOST;
   // The runner's default kind; spelled through the bin's own flag table so the
   // free-suite environment scan (test/gstack-session-kind.test.ts) stays clean.
   out[SESSION_KIND_VAR] = RUNNER_KIND;
@@ -58,6 +60,16 @@ export function resultOf(out: string, phase: string, voice: 'native' | 'outside'
 }
 /** The sealed copy a completed voice is bound to. */
 export const boundOf = (out: string, phase: string, voice: 'native' | 'outside'): string => path.join(out, readRun(out).phases[phase][voice].output);
+/**
+ * A `rec`/`all` reply that carries every open Critical/High finding item into the build (`<id>b`, no plan change),
+ * so a test about another gate mechanism keeps its flow; `extra` tokens are appended to the except list.
+ */
+export function recCarrying(out: string, base = 'all', extra: string[] = []): string {
+  const carry = (JSON.parse(fs.readFileSync(path.join(out, 'gate.json'), 'utf8')).items as Array<{ id: string; finding?: string[] }>).filter(i => i.finding).map(i => `${i.id}b`);
+  const tokens = [...carry, ...extra];
+  return tokens.length ? `${base} except ${tokens.join(' ')}` : base;
+}
+
 export function attemptsOf(out: string, phase: string): { native: string; outside: string } {
   const run = readRun(out);
   return { native: run.phases[phase].native.attempt, outside: run.phases[phase].outside.attempt };

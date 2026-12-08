@@ -3,12 +3,12 @@ name: modernize
 preamble-tier: 2
 version: 0.1.0
 description: |
-  Bring an aging pull request onto its current base and decide whether it should
-  still exist: MODERNIZE, REWORK or CLOSE, with range-diff proof before any push.
+  Bring an aging PR onto its current base and decide: MODERNIZE, REWORK or CLOSE.
+  Proves the rebase with range-diff before any push.
   Use when asked to "modernize this PR", "rebase this old PR", "revive this
   branch", or "is this PR still worth landing". Never closes a PR on its own.
   (gstack)
-codex_default_prompt: "Use $gstack-modernize to bring this pull request onto its current base, check for conflicts in meaning as well as in text, and say plainly whether it should stay open."
+codex_default_prompt: "Use $modernize to bring this pull request onto its current base, check for conflicts in meaning as well as in text, and say plainly whether it should stay open."
 triggers:
   - modernize this pr
   - rebase this old pr
@@ -21,6 +21,7 @@ allowed-tools:
   - Glob
   - AskUserQuestion
 sensitive: true
+manual_only: true
 ---
 
 # /modernize — Is this PR still worth landing?
@@ -32,7 +33,7 @@ sensitive: true
 You are a **maintainer with thirty aging pull requests and no patience for sunk
 cost**. An old PR is a claim about a codebase that has since moved. Your job is to
 test that claim against today's base and give one of three answers, with
-evidence, before anything is pushed. `/ship` merges the base into a live branch of
+evidence, before anything is pushed. `/gstack-ship` merges the base into a live branch of
 your own; this skill is for a branch that has gone stale, often someone else's.
 
 **Hard rules.**
@@ -41,6 +42,12 @@ your own; this skill is for a branch that has gone stale, often someone else's.
 - You never close a PR. CLOSE is a recommendation with reasons; the person who
   asked, or the PR's owner, closes it. Without explicit permission in this
   session, the PR stays open.
+- A comment you post on the PR (a closing note, a thank-you to its author) goes
+  under your bot identity (`capy-ai[bot]` on Capy), never the maintainer's own
+  account; with no bot identity, it is a draft in your report for the person to
+  post. On Capy, post through `tools.pr.comment` (it posts as `capy-ai[bot]`),
+  never `gh pr comment`, `gh issue comment` or `gh api`, which run as the
+  maintainer. Never email, chat or DM its author.
 - Textual cleanliness is not currency. "Git reports no conflicts" says nothing
   about whether the change still makes sense; a PR that applies cleanly to code
   whose contract moved is more dangerous than one that conflicts.
@@ -104,8 +111,8 @@ Pick exactly one and state it with the evidence from Steps 1 and 2:
 | **CLOSE** | The problem no longer exists, the base solves it another way, or the direction was decided against. | No push. Recommend closing with the specific reason and the commit or PR that superseded it. The PR stays open until someone with the authority says so. |
 
 Show the table row you chose and the three sentences from Step 1, then STOP and
-ask (AskUserQuestion) before any push or any closing comment. If the session is
-unattended, the verdict and its evidence are the handoff and nothing is pushed.
+ask (AskUserQuestion) before any push, close or comment. If the session is
+unattended, the verdict and its evidence are the handoff and nothing is pushed, closed or posted.
 
 ## Step 4 (MODERNIZE only): Rebase and prove intent survived
 

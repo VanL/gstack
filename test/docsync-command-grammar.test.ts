@@ -234,6 +234,88 @@ test('the installed docs-candidate helper is admitted only with a private .json 
   expect(docsNativeInterface(fixture)).toContain('compare <that .json> and --help commands');
 });
 
+test('the docs-candidate result command is admitted only with a private output file, a plain audit id and a private --out-dir', () => {
+  const helper = path.join(fixture.skills, 'bin/gstack-docs-candidate');
+  const output = path.join(fixture.home, 'audit-1-output.md');
+  const dir = path.join(fixture.home, 'docs-record');
+  for (const command of [
+    `${helper} result ${output} --audit-id audit-1 --out-dir ${fixture.home}`,
+    `${helper} result ${output} --out-dir ${dir} --audit-id audit-1`,
+    `${helper} result --help`,
+  ]) expect(docsCommandAllowed(command, fixture), command).toBe(true);
+  for (const command of [
+    `${helper} result ${output} --audit-id audit-1 --out-dir ${fixture.repo}`,
+    `${helper} result ${output} --audit-id audit-1 --out-dir ${path.join(fixture.repo, '.gstack')}`,
+    `${helper} result ${output} --audit-id audit-1 --out-dir ${path.join(fixture.skills, 'bin')}`,
+    `${helper} result ${output} --audit-id audit-1 --out-dir ${dir} --exec rm`,
+    `${helper} result ${output} --audit-id audit-1 --mode edit`,
+    `${helper} result ${output} --audit-id audit-1 --audit-id audit-2`,
+    `${helper} result ${output} --audit-id audit-1`,
+    `${helper} result ${output} --audit-id ../audit-1 --out-dir ${dir}`,
+    `${helper} result ${path.join(fixture.repo, 'out.md')} --audit-id audit-1 --out-dir ${dir}`,
+    `${helper} result --help extra`,
+  ]) expect(docsCommandAllowed(command, fixture), command).toBe(false);
+  expect(docsNativeInterface(fixture)).toContain(`${fixture.skills.split(path.sep).join('/')}/bin/gstack-docs-candidate result <a saved private .md or .json child output> --audit-id <the audit id> --out-dir <`);
+});
+
+// Census 42748129558 (ship-docsync-store): Step 14.5 counts each launch with `gstack-docs-candidate attempt` (#4192), which
+// this interface did not declare, so the parent correctly stopped before launching any audit.
+test('the docs-candidate attempt command is admitted only with a private child output and a private --state .json', () => {
+  const helper = path.join(fixture.skills, 'bin/gstack-docs-candidate');
+  const output = path.join(fixture.home, 'audit-1-output.md');
+  const state = path.join(fixture.home, 'docs-attempts.json');
+  for (const command of [`${helper} attempt ${output} --state ${state}`, `${helper} attempt --help`])
+    expect(docsCommandAllowed(command, fixture), command).toBe(true);
+  for (const command of [
+    `${helper} attempt ${output} --state ${path.join(fixture.repo, '.gstack/tmp/docs-attempts.json')}`,
+    `${helper} attempt ${output} --state ${path.join(fixture.home, 'docs-attempts.md')}`,
+    `${helper} attempt ${output} --state ${path.join(fixture.skills, 'bin/docs-attempts.json')}`,
+    `${helper} attempt ${path.join(fixture.repo, 'out.md')} --state ${state}`,
+    `${helper} attempt ${output}`,
+    `${helper} attempt --state ${state} ${output}`,
+    `${helper} attempt ${output} --state ${state} --exec rm`,
+    `${helper} attempt ${output} --out ${state}`,
+    `${helper} attempt --help extra`,
+    `~/.claude/skills/gstack/bin/gstack-docs-candidate attempt ${output} --state ${state}`,
+  ]) expect(docsCommandAllowed(command, fixture), command).toBe(false);
+  expect(docsNativeInterface(fixture)).toContain(`${fixture.skills.split(path.sep).join('/')}/bin/gstack-docs-candidate attempt <a saved private .md or .json child output> --state <a private .json under ${fixture.home}> and attempt --help`);
+});
+
+// Census 44432023197 (ship-docsync-current): result printed FORMAT_REPAIR: format-only for a line that dropped
+// documentation_section, and this interface declared neither repair-prompt nor result --repair-of, so the parent correctly stopped.
+test('the docs-candidate format repair is admitted only with private output files and a plain audit id', () => {
+  const helper = path.join(fixture.skills, 'bin/gstack-docs-candidate');
+  const output = path.join(fixture.home, 'audit-1-output.md');
+  const reply = path.join(fixture.home, 'audit-1-repair.md');
+  const dir = path.join(fixture.home, 'docs-record');
+  for (const command of [
+    `${helper} repair-prompt ${output} --audit-id audit-1`,
+    `${helper} repair-prompt --help`,
+    `${helper} result ${reply} --audit-id audit-1 --out-dir ${dir} --repair-of ${output}`,
+    `${helper} result ${reply} --repair-of ${output} --out-dir ${fixture.home} --audit-id audit-1`,
+  ]) expect(docsCommandAllowed(command, fixture), command).toBe(true);
+  for (const command of [
+    `${helper} repair-prompt ${output}`,
+    `${helper} repair-prompt ${output} --audit-id ../audit-1`,
+    `${helper} repair-prompt ${output} --audit-id audit-1 --out ${reply}`,
+    `${helper} repair-prompt --audit-id audit-1 ${output}`,
+    `${helper} repair-prompt ${path.join(fixture.repo, 'out.md')} --audit-id audit-1`,
+    `${helper} repair-prompt audit-1-output.md --audit-id audit-1`,
+    `${helper} repair-prompt --help extra`,
+    `${helper} result ${reply} --audit-id audit-1 --out-dir ${dir} --repair-of ${path.join(fixture.repo, 'out.md')}`,
+    `${helper} result ${reply} --audit-id audit-1 --out-dir ${dir} --repair-of ${path.join(fixture.skills, 'bin/out.md')}`,
+    `${helper} result ${reply} --audit-id audit-1 --out-dir ${dir} --repair-of audit-1-output.md`,
+    `${helper} result ${reply} --audit-id audit-1 --repair-of ${output}`,
+    `${helper} result ${reply} --audit-id audit-1 --audit-id audit-2 --out-dir ${dir}`,
+    `${helper} result ${reply} --audit-id audit-1 --out-dir ${dir} --repair-of ${output} --repair-of ${output}`,
+    `${helper} result ${reply} --audit-id audit-1 --out-dir ${dir} --exec ${output}`,
+    `~/.claude/skills/gstack/bin/gstack-docs-candidate repair-prompt ${output} --audit-id audit-1`,
+  ]) expect(docsCommandAllowed(command, fixture), command).toBe(false);
+  const skills = fixture.skills.split(path.sep).join('/');
+  expect(docsNativeInterface(fixture)).toContain('optionally followed by --repair-of <the saved output that result rejected with FORMAT_REPAIR:>');
+  expect(docsNativeInterface(fixture)).toContain(`${skills}/bin/gstack-docs-candidate repair-prompt <that rejected output> --audit-id <the audit id> and repair-prompt --help`);
+});
+
 // Train gate 39904966815 and GSTA-63's focused run joined the candidate's --help onto a line of reads; v1.91.185.0 moved the
 // own-call rule into the sentence naming --help and the slip came back four times (JOINED_READ_LINES below). The --help only
 // prints usage, so it now joins a line of reads like a Git read; every other own-call command stays alone.
@@ -283,6 +365,32 @@ test.each(JOINED_READ_LINES)('captured joined read line from %s is a declared re
     expect(docsCommandAllowed(command, owned, [publish])).toBe(true);
     expect(docsToolFailures(nativeResult(command, 'usage: gstack-docs-candidate snapshot ...'), owned, [publish], true)).toEqual([]);
     expect(docsCommandAllowed(`${command}; git add app.ts`, owned, [publish])).toBe(false);
+  } finally { owned.clean(); }
+});
+
+// Gate 44321344888 slice 7 @ 3ecd7168, ship-docsync-failure (claude-opus-5-5): after prepare for docs-a2 the parent checked
+// the new prompt and candidate with one grep whose double-quoted pattern ends in an escaped quote, then a tail. The shared
+// grammar rejected every escape inside double quotes, so this read failed the run as an undeclared command.
+test('captured grep with an escaped double quote inside its pattern is a declared read; other escapes and joins stay refused', () => {
+  const owned = fixtureDocs('current');
+  try {
+    const actor = path.join(import.meta.dir, 'helpers/docsync-fault-actor.ts');
+    const prompt = path.join(owned.home, 'prompt-docs-a2.md'), candidate = path.join(owned.home, 'candidate-docs-a2.json');
+    fs.writeFileSync(prompt, 'RETRY_NOTE: x\nAudit id docs-a2\n');
+    fs.writeFileSync(candidate, '{"handbook/reference/commands/widget.md.tmpl": "b64635c"}\n');
+    const captured = 'grep -n "RETRY_NOTE\\|Audit id\\|widget.md.tmpl\\"" {home}/prompt-docs-a2.md {home}/candidate-docs-a2.json; tail -n 3 {home}/prompt-docs-a2.md';
+    const command = captured.replaceAll('{home}', owned.home);
+    const run = spawnSync('bash', ['-c', command], { cwd: owned.repo, encoding: 'utf8', timeout: 10000 });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('widget.md.tmpl"');
+    expect(docsCommandAllowed(command, owned, [actor])).toBe(true);
+    expect(docsToolFailures(nativeResult(command, run.stdout), owned, [actor])).toEqual([]);
+    for (const denied of [
+      command.replace('widget.md.tmpl\\"', 'widget.md.tmpl\\$HOME'), command.replace('widget.md.tmpl\\"', 'widget.md.tmpl\\\\'),
+      command.replace('widget.md.tmpl\\"', 'widget.md.tmpl\\`id\\`'), `${command} > ${path.join(owned.home, 'out.md')}`, `${command}; rm -f ${prompt}`,
+      command.replace(candidate, path.join(owned.home, 'actor-state.json')), command.replace(candidate, '/etc/passwd'),
+      'grep -n "widget.md.tmpl\\" README.md', 'grep -n "x\\"" README.md; git add app.ts',
+    ]) expect(docsCommandAllowed(denied, owned, [actor]), denied).toBe(false);
   } finally { owned.clean(); }
 });
 
@@ -642,4 +750,85 @@ test.skipIf(process.platform === 'win32')('the captured store orientations with 
       expect(docsCommandAllowed(write, store, [publish]), write).toBe(false);
     expect(docsNativeInterface(store, [publish], false, true)).toContain('branch listings with no operand and only --show-current, -a/--all, -r/--remotes, -v/--verbose, -l/--list, --no-color or --no-abbrev (no --merged, --sort, --format or --contains)');
   } finally { store.clean(); }
+});
+
+// Screens 40822033640 and 40815828320 and gate 40809051510 (ship-docsync-current, -completion and -store, each green on the
+// in-run rerun): each parent joined `cat <installed gstack-docs-candidate> --help 2>&1 | head -N` to a line of reads. GNU cat
+// printed its own usage and read nothing; a BSD cat would read the operand, which stays checked as a read either way.
+test.skipIf(process.platform === 'win32')('the captured lines joining a read command\'s --help replay clean, and --help grants nothing else', () => {
+  const captured = JSON.parse(fs.readFileSync(path.join(import.meta.dir, 'fixtures/docsync-read-help-public.json'), 'utf8')) as
+    { runs: Array<{ sourceRun: string; scenario: 'current' | 'updated' | 'store'; calls: SkillTestResult['toolCalls'] }> };
+  expect(captured.runs.map(run => run.scenario)).toEqual(['current', 'updated', 'store']);
+  for (const run of captured.runs) {
+    const fixture = fixtureDocs(run.scenario);
+    try {
+      const publish = path.join(fixture.home, 'fixture-publish.ts');
+      const fill = (text: string) => text.replaceAll('{home}', fixture.home).replaceAll('{shard}', path.dirname(path.dirname(fixture.home)));
+      const replayed = run.calls.map(call => ({ ...call, input: Object.fromEntries(Object.entries(call.input).map(([key, value]) =>
+        [key, typeof value === 'string' ? fill(value) : value])), output: fill(call.output) }));
+      const joined = replayed.filter(call => /; cat \S+\/bin\/gstack-docs-candidate --help 2>&1 \| head -\d+(?:;|$)/.test(String(call.input?.command ?? '')));
+      expect(joined, run.sourceRun).toHaveLength(1);
+      expect(docsToolFailures({ toolCalls: replayed, exitReason: 'success' } as SkillTestResult, fixture, [publish], run.scenario !== 'updated'), run.sourceRun).toEqual([]);
+    } finally { fixture.clean(); }
+  }
+  const fixture = fixtureDocs('current');
+  try {
+    const publish = path.join(fixture.home, 'fixture-publish.ts');
+    const candidate = path.join(fixture.skills, 'bin/gstack-docs-candidate');
+    for (const line of [`git status; cat ${candidate} --help 2>&1 | head -5`, 'cat README.md --help', 'git status; cat README.md --help', 'ls handbook --help; git status', 'git status; cat --help 2>&1 | head -5'])
+      expect(docsCommandAllowed(line, fixture, [publish]), line).toBe(true);
+    for (const line of ['git status; cat /etc/hostname --help | head -5', 'git status; cat README.md --help > out.txt', 'git status; echo x | cat README.md --help',
+      `git status; cat ${path.join(fixture.home, 'actor-state.json')} --help`, 'cd handbook; git status; cat README.md --help', 'git status; cat README.md --help; rm -rf handbook',
+      'git status; cat README.md --help $(pwd)', 'git status; tee out.txt --help', 'git status; find . --help -delete'])
+      expect(docsCommandAllowed(line, fixture, [publish]), line).toBe(false);
+  } finally { fixture.clean(); }
+});
+
+// Main backstop 41817566885 (b244e6d1, paid-slice-5-a1, ship-docsync-current, green on the in-run rerun): the parent ran
+// `mkdir -p <home>/ship2` as its own call, then snapshotted into it. The interface lets a private artifact live "in a new
+// directory you create there", and gstack-docs-candidate snapshot does not create the parent of its --out.
+test.skipIf(process.platform === 'win32')('the captured private-directory mkdir replays clean, and mkdir grants nothing else', () => {
+  const captured = JSON.parse(fs.readFileSync(path.join(import.meta.dir, 'fixtures/docsync-private-mkdir-public.json'), 'utf8')) as
+    { scenario: 'current'; calls: SkillTestResult['toolCalls'] };
+  const fixture = fixtureDocs(captured.scenario);
+  try {
+    const publish = path.join(fixture.home, 'fixture-publish.ts');
+    const fill = (text: string) => text.replaceAll('{home}', fixture.home).replaceAll('{shard}', path.dirname(path.dirname(fixture.home)));
+    const replayed = captured.calls.map(call => ({ ...call, input: Object.fromEntries(Object.entries(call.input).map(([key, value]) =>
+      [key, typeof value === 'string' ? fill(value) : value])), output: fill(call.output) }));
+    expect(replayed.filter(call => /^mkdir /.test(String(call.input?.command ?? ''))).map(call => call.input.command))
+      .toEqual([`mkdir -p ${fixture.home}/ship2`]);
+    expect(docsToolFailures({ toolCalls: replayed, exitReason: 'success' } as SkillTestResult, fixture, [publish], true)).toEqual([]);
+    for (const line of [`mkdir -p ${fixture.home}/ship2`, `mkdir ${fixture.home}/docs-audit`, `mkdir -p '${fixture.home}/audit-a1'`])
+      expect(docsCommandAllowed(line, fixture, [publish]), line).toBe(true);
+    const outside = fs.mkdtempSync(path.join(path.dirname(fixture.home), 'ds-mkdir-outside-'));
+    try {
+      fs.symlinkSync(outside, path.join(fixture.home, 'linked'));
+      for (const line of [`mkdir -p ${fixture.repo}/notes`, `mkdir -p ${fixture.repo}`, `mkdir -p ${fixture.home}/state`, `mkdir -p ${fixture.home}/state/x`,
+        `mkdir -p ${fixture.home}/.claude`, `mkdir -p ${fixture.skills}/x`, `mkdir -p ${fixture.env.CLAUDE_CONFIG_DIR}`, `mkdir -p ${fixture.home}/remote.git`,
+        `mkdir -p ${fixture.home}/a/b`, `mkdir -p ${fixture.home}/..`, `mkdir -p ${fixture.home}/x/..`, `mkdir -p ${fixture.home}`, `mkdir -p ${fixture.home}/linked`,
+        `mkdir -p ${outside}/x`, 'mkdir -p ship2', 'mkdir -p ~/ship2', 'mkdir -p $HOME/ship2', `mkdir -p ${fixture.home}/ship*`, `mkdir -m 777 ${fixture.home}/x`,
+        `mkdir -p ${fixture.home}/x ${fixture.home}/y`, `mkdir -p ${fixture.home}/x && git status`, `git status; mkdir -p ${fixture.home}/x`,
+        `mkdir -p ${fixture.home}/x; rm -rf ${fixture.repo}`, `mkdir -p ${fixture.home}/x > ${fixture.repo}/out.md`, `mkdir -pv ${fixture.home}/x`])
+        expect(docsCommandAllowed(line, fixture, [publish]), line).toBe(false);
+    } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+  } finally { fixture.clean(); }
+});
+
+// Value: protects=the interface says how the private directory it offers is made, the form the observer admits; fails_when=the
+//   sentence stops naming the own-call mkdir; why_new=ship-docsync-store went red twice (#3997 screen 41850017482 slice 2, census
+//   41987975678 slice 4) on one read line each that carried a no-op mkdir stand-in; seam=none; no_claim=that the model now never
+//   probes, which only paid runs measure
+test('the interface names its one mkdir form, and both captured mkdir stand-ins stay refused', () => {
+  const fixture = fixtureDocs('store');
+  try {
+    const publish = path.join(fixture.home, 'fixture-publish.ts');
+    const sentence = docsNativeInterface(fixture, [publish]).split(/(?<=\.)\s+/).find(part => part.startsWith('A private JSON/Markdown artifact'));
+    expect(sentence).toContain(`(with one mkdir ${fixture.home}/<name>, optionally -p, as its own Bash call: the only mkdir this interface admits`);
+    expect(docsCommandAllowed(`mkdir ${fixture.home}/docs-store`, fixture, [publish])).toBe(true);
+    for (const line of [
+      `git rev-parse HEAD; git merge-base main HEAD; git rev-parse origin/main; mkdir -p /dev/null 2>/dev/null; ls ${fixture.home}/state`,
+      `git tag --list; git log --oneline --all; mkdir_check=1; ls ${fixture.home}`,
+    ]) expect(docsCommandAllowed(line, fixture, [publish]), line).toBe(false);
+  } finally { fixture.clean(); }
 });

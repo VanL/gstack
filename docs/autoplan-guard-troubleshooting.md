@@ -70,7 +70,7 @@ journal's directory is the same folder as the project, spelled differently.
 `unrecognized_shape:compaction_unreachable` means records after a Claude Code
 compaction hang from a compact boundary whose logical parent loops back
 instead of reaching the session root, in a layout gstack does not read yet
-(Claude Code 2.1.300's preserved segment is read). Earlier gstack versions
+(the preserved segments of Claude Code 2.1.300 and 2.1.317 are read). Earlier gstack versions
 dropped those records and denied the next phase with `close_incomplete`.
 Please report the detail and version.
 
@@ -214,8 +214,23 @@ be verified, so Claude Code is not writing it to the journal in time.
 <a id="publication-missing"></a>
 ### `publication_missing`
 No filled report for the previous phase appears after its close packet Read.
-Publish it as your own assistant text in a message whose only tool call is
+Publish it as your own visible assistant text, starting with the line
+`**Phase <N> complete.**`, in a message whose only tool call is
 `true autoplan-published <phase>`, then enter the next phase in a later message.
+The close packet, the active plan or any saved report file does not publish it:
+the guard's job is to see the report in the conversation, and a file the model
+can write without sending the report would let a phase start unpublished.
+
+<a id="publication-not-visible"></a>
+### `publication_not_visible`
+A `true autoplan-published` message came after the close packet Read, but
+none of those messages carried visible text, so nothing was published. Text
+written in reasoning (thinking) is visible to neither the user nor the guard;
+an unattended run that keeps putting its report there gets this denial on
+every attempt instead of a fallback. Send one message whose visible text is the
+filled report, starting with `**Phase <N> complete.**`, with
+`true autoplan-published <phase>` as its only tool call, then enter the next
+phase in a later message. The denial names the exact command.
 
 <a id="publication-unflushed"></a>
 ### `publication_unflushed`
@@ -257,6 +272,13 @@ the same three paths. An errored init is skipped, so a later successful init
 still binds. This denial applies when no init ever succeeded, or when an
 errored init follows a good one.
 
+An init whose output is not its JSON result (extra text, or no single text
+block) also counts as failed, and the message adds "without a leading cd" to
+the re-run hint. The one exception is the `Shell cwd was reset to <dir>` line
+Claude Code adds as the last line of a Bash result when the command's `cd`
+left the session's folder: the guard removes exactly that line before reading
+an init or checkpoint result (#3651).
+
 <a id="init-unbindable"></a>
 ### `init_unbindable`
 Init ran through a shell variable, substitution, chaining, a pipe or a
@@ -277,7 +299,8 @@ The hook failed unexpectedly. Restore the installation (`./setup`).
 <a id="foreign-install"></a>
 ### `foreign_install`
 The phase file belongs to another gstack installation than the hook. Restore
-this installation (`./setup`).
+this installation (`./setup`). When the requested section path does not exist,
+the denial instead names this installation's section file; read that path.
 
 ## Transient denials
 

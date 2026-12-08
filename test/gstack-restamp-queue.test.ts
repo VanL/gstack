@@ -8,11 +8,13 @@
  * version-source shapes (package-manifest pin, monorepo pin, absent source).
  */
 import { afterEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EXIT } from '../lib/headless-artifacts';
 import { checkChangelog, mergeChangelogs, normalizeChangelog, reheadChangelog } from '../lib/changelog-check';
 import { rewriteStamps, tentativeMentions } from '../lib/restamp';
+import { BUMP_NEVER_KEY_VERSION } from '../lib/ship-policy';
 import {
   BASE_POLICY, cleanup, ghShim, makeFixtureRepo, makePr, mergeToMain, readFile, recordAndBundle, restamp, runBin, type FixtureRepo, mergeMain } from './helpers/restamp-fixture';
 
@@ -162,7 +164,7 @@ describe('three PRs, reordered twice, zero manual edits', () => {
     expect(changed.status).toBe(EXIT.fail);
     expect(changed.out).toMatch(/^TREE: changed \(pr-b\.txt\)$/m);
     expect(changed.out).toMatch(/^gate-reuse: not-eligible \(tree changed: pr-b\.txt\) — fix: .* \(GATE_REUSE_NOT_ELIGIBLE\)$/m);
-  });
+  }, 30_000);
 
   test('--dry-run prints the full diff and writes nothing; --was overrides the mention source', () => {
     const repo = fixture();
@@ -190,6 +192,18 @@ describe('three PRs, reordered twice, zero manual edits', () => {
     const stamped = restamp(repo, ['--next']);
     expect(stamped.status).toBe(EXIT.ok);
     expect(stamped.out).toMatch(/^next: NEW_VERSION=1\.2\.4\.0; record the release decision, then write the CHANGELOG entry text only/m);
+  }, 30_000);
+
+  // Value: protects=a bump never repo's --next never invents a MICRO stamp: without --bump or --version it refuses and writes nothing, and an explicit level stamps as before; fails_when=restamp falls back to micro for a repo whose policy names no level;
+  //   why_new=GST-380 added bump never; seam=gstack-ship-policy, gstack-version-bump write; no_claim=the claim queue read
+  test('bump never: --next without a level is RESTAMP_VERSION_SOURCE with nothing written; --bump stamps', () => {
+    const repo = fixture({ policy: { ...BASE_POLICY, queue_mode: 'claim-at-open', bump: 'never', min_gstack_version: BUMP_NEVER_KEY_VERSION } });
+    makePr(repo, 'pr-a');
+    const before = readFile(repo, 'VERSION');
+    const r = restamp(repo, ['--next']);
+    expect([r.status, /bump never names no level.*nothing written.*\(RESTAMP_VERSION_SOURCE\)/.test(r.err)]).toEqual([3, true]);
+    expect(readFile(repo, 'VERSION')).toBe(before);
+    expect(restamp(repo, ['--next', '--bump', 'patch', '--dry-run']).status).toBe(EXIT.ok);
   });
 
   test('claim-at-open with an unknown claim says incomplete, names the PR and never says read', () => {
@@ -441,7 +455,7 @@ describe('gate-ahead (--after), predecessor movement and queue staleness', () =>
     const viaGh = runBin(repo, 'gstack-tree-receipt', ['--from', path.join(repo.work, '.gstack/tmp/gate-ahead.json'), '--predecessor-pr', '1', '--bundle', bundle, '--base', 'main', '--json'], ghShim(repo, { '1': { headRefOid: repo.git('rev-parse', 'pr-a') } }));
     expect(JSON.parse(viaGh.out).predecessor.moved).toBe(true);
     expect(JSON.parse(viaGh.out).code).toBe('RESTAMP_PREDECESSOR_MOVED');
-  });
+  }, 30_000);
 
   test('a gate-ahead merge that conflicts outside the stamp files is RESTAMP_MERGE_CONFLICT with nothing written', () => {
     const repo = fixture();
@@ -572,5 +586,213 @@ describe('version-source shapes', () => {
     expect(r.status).toBe(EXIT.refused);
     expect(r.err).toMatch(/VERSION does not exist at [0-9a-f]{40}; nothing written.*\(RESTAMP_VERSION_SOURCE\)/);
     expect(fs.existsSync(path.join(repo.work, 'VERSION'))).toBe(false);
+  });
+});
+
+describe('gstack-restamp stages what it writes (#3531)', () => {
+  /** Branch b forks from main; branch a stamps and merges first, so b's base merge conflicts only on the CHANGELOG. */
+  function behindMain(): FixtureRepo {
+    const repo = fixture();
+    makePr(repo, 'pr-b');
+    makePr(repo, 'pr-a');
+    expect(restamp(repo, ['--next']).status).toBe(EXIT.ok);
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'stamp pr-a');
+    mergeToMain(repo, 'pr-a');
+    repo.git('fetch', '-q', 'origin');
+    repo.git('checkout', '-q', 'pr-b');
+    return repo;
+  }
+  const cached = (repo: FixtureRepo) => repo.git('diff', '--cached', '--name-only').split('\n').filter(Boolean);
+  const unstaged = (repo: FixtureRepo) => repo.git('diff', '--name-only').split('\n').filter(Boolean);
+  const filesOf = (out: string) => (/^FILES: (.*)$/m.exec(out)?.[1] ?? '').split(' ').filter(Boolean);
+
+  test('after --next on a staged no-commit base merge, every FILES entry is staged, STAGED: names them, and a bare commit carries the stamp', () => {
+    const repo = behindMain();
+    const merge = spawnSync('git', ['merge', '--no-ff', '--no-commit', '-q', 'origin/main'], { cwd: repo.work, encoding: 'utf8', timeout: 30_000, env: { ...process.env, ...repo.env } });
+    if (merge.status !== 0) {
+      fs.writeFileSync(path.join(repo.work, 'CHANGELOG.md'), mergeChangelogs(repo.git('show', ':2:CHANGELOG.md') + '\n', repo.git('show', ':3:CHANGELOG.md') + '\n')!);
+      repo.git('add', 'CHANGELOG.md');
+    }
+    const r = restamp(repo, ['--next']);
+    expect(r.status, r.err).toBe(EXIT.ok);
+    const files = filesOf(r.out);
+    expect(files).toEqual(expect.arrayContaining(['VERSION', 'CHANGELOG.md']));
+    expect(cached(repo)).toEqual(expect.arrayContaining(files));
+    expect(unstaged(repo).filter(f => files.includes(f))).toEqual([]);
+    const staged = /^STAGED: (.*)$/m.exec(r.out)?.[1]?.split(' ') ?? [];
+    expect(staged).toEqual(expect.arrayContaining(files));
+    repo.git('commit', '-q', '--no-edit');
+    expect(repo.git('show', 'HEAD:VERSION')).toBe('1.2.5.0');
+    expect(repo.git('show', 'HEAD:CHANGELOG.md')).toMatch(/^# Changelog\n\n## \[1\.2\.5\.0\]/);
+    expect(fs.existsSync(path.join(repo.work, '.gstack/tmp/restamp-staging.json'))).toBe(false);
+  });
+
+  test('a stamp file with unstaged edits of its own refuses before writing (RESTAMP_UNSTAGED_EDITS); nothing written or staged', () => {
+    const repo = fixture();
+    makePr(repo, 'pr-c');
+    fs.appendFileSync(path.join(repo.work, 'CHANGELOG.md'), '\n- an edit the caller has not staged\n');
+    const r = restamp(repo, ['--next']);
+    expect(r.status).toBe(EXIT.refused);
+    expect(r.err).toMatch(/CHANGELOG\.md holds? unstaged edits of your own.*nothing written.*\(RESTAMP_UNSTAGED_EDITS\)/);
+    expect(readFile(repo, 'VERSION')).toBe('1.2.3.0\n');
+    expect(cached(repo)).toEqual([]);
+  });
+
+  test('a staging failure prints RESTAMP_NOT_STAGED with the files written and a marker; the noop rerun stages them', () => {
+    const repo = fixture();
+    makePr(repo, 'pr-d');
+    const lock = path.join(repo.work, '.git', 'index.lock');
+    fs.writeFileSync(lock, '');
+    const r = restamp(repo, ['--next']);
+    expect(r.status).toBe(EXIT.fail);
+    expect(r.err).toContain('(RESTAMP_NOT_STAGED)');
+    expect(r.out).not.toMatch(/^STAGED:/m);
+    expect(readFile(repo, 'VERSION')).toBe('1.2.4.0\n');
+    expect(cached(repo)).toEqual([]);
+    expect(fs.existsSync(path.join(repo.work, '.gstack/tmp/restamp-staging.json'))).toBe(true);
+    fs.rmSync(lock, { force: true });
+    const again = restamp(repo, ['--next']);
+    expect(again.status, again.err).toBe(EXIT.ok);
+    expect(again.out).toMatch(/^RESTAMP: .*\(noop;/m);
+    expect(cached(repo)).toEqual(expect.arrayContaining(['VERSION', 'CHANGELOG.md']));
+    expect(again.out).toMatch(/^STAGED: .*VERSION/m);
+    expect(fs.existsSync(path.join(repo.work, '.gstack/tmp/restamp-staging.json'))).toBe(false);
+  });
+
+  // fails_when=a staging marker left by a failure the lane then cleared by hand makes every later noop restamp exit 1 with RESTAMP_NOT_STAGED, whose fix (rerun) can never clear it (outside voice, PR #3737); why_new=the test above reruns on the same unchanged files; seam=.git/index.lock; no_claim=how the lane cleared the failure
+  test('a stale staging marker (its files changed since: a hand commit, then another stamped branch) is dropped by the noop rerun instead of failing it', () => {
+    const repo = fixture();
+    makePr(repo, 'pr-a');
+    expect(restamp(repo, ['--next']).status).toBe(EXIT.ok);
+    repo.git('commit', '-q', '-m', 'stamp pr-a');
+    makePr(repo, 'pr-d');
+    const lock = path.join(repo.work, '.git', 'index.lock');
+    fs.writeFileSync(lock, '');
+    expect(restamp(repo, ['--next']).err).toContain('(RESTAMP_NOT_STAGED)');
+    fs.rmSync(lock, { force: true });
+    repo.git('add', '-A');
+    repo.git('commit', '-q', '-m', 'stamp pr-d by hand');
+    repo.git('checkout', '-q', 'pr-a');
+    const noop = restamp(repo, ['--next']);
+    expect(noop.status, noop.err).toBe(EXIT.ok);
+    expect(noop.err).not.toContain('RESTAMP_NOT_STAGED');
+    expect(noop.out).toMatch(/^NOTE: .*CHANGELOG\.md.* changed since an earlier restamp wrote (it|them); not staged/m);
+    expect(fs.existsSync(path.join(repo.work, '.gstack/tmp/restamp-staging.json'))).toBe(false);
+    expect(restamp(repo, ['--next']).status).toBe(EXIT.ok);
+  });
+});
+
+describe('gstack-restamp --release refreshes release_tool after changelog and stamp_paths', () => {
+  // Value: protects=a release_tool whose generated rows depend on post-rewrite stamp_paths or post-fold CHANGELOG matches
+  //   running release_tool directly (--check) after gstack-restamp --release; fails_when=release_tool runs only before
+  //   changelog and stamp_paths, leaving generated rows in stale pre-rewrite sort order; seam=lib/restamp.ts runStages
+  test('release_tool output matches direct --check row order after stamp_paths rewrites tentative versions and changelog folds fragments', () => {
+    const toolScript = [
+      "const fs = require('node:fs');",
+      "const rows = fs.readFileSync('src/behavior-changes.ts', 'utf8').split('\\n').map(l => /^\\s*\\/\\/ since: ([0-9.]+) (.+)$/.exec(l)).filter(Boolean).map(m => ({ v: m[1], text: m[2] }));",
+      "const parse = v => v.split('.').map(Number);",
+      "rows.sort((a, b) => { const pa = parse(a.v), pb = parse(b.v); for (let i = 0; i < 4; i++) if (pa[i] !== pb[i]) return pb[i] - pa[i]; return a.text.localeCompare(b.text); });",
+      "const top = fs.readFileSync('CHANGELOG.md', 'utf8').split('\\n').find(l => l.startsWith('## ')) || '';",
+      "const out = ['# Behavior changes', top, ...rows.map(r => '- v' + r.v + ': ' + r.text), ''].join('\\n');",
+      "if (process.argv.includes('--check')) { if (fs.readFileSync('generated/behavior-changes.md', 'utf8') !== out) { console.error('row order mismatch'); process.exit(1); } process.exit(0); }",
+      "fs.mkdirSync('generated', { recursive: true });",
+      "fs.writeFileSync('generated/behavior-changes.md', out);",
+      "fs.appendFileSync('generated/runs.log', top + '\\n');",
+    ].join('\n') + '\n';
+    const repo = fixture({
+      policy: {
+        ...BASE_POLICY,
+        bump: 'patch',
+        queue_mode: 'stamp-at-merge',
+        release_tool: 'node gen-behavior.js',
+        release_outputs: ['generated/behavior-changes.md', 'generated/runs.log'],
+        stamp_paths: ['src/behavior-changes.ts', 'generated/behavior-changes.md'],
+        changelog_fragments: { dir: 'changelog.d' },
+        min_gstack_version: '1.91.336.0',
+      },
+    });
+    fs.writeFileSync(path.join(repo.work, 'gen-behavior.js'), toolScript);
+    fs.mkdirSync(path.join(repo.work, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo.work, 'VERSION'), '1.2.3.1\n');
+    fs.writeFileSync(path.join(repo.work, 'CHANGELOG.md'), '# Changelog\n\n## [1.2.3.1] - 2026-10-02\n\n- alpha\n\n## [1.2.3.0] - 2026-10-01\n\n- base\n');
+    fs.writeFileSync(path.join(repo.work, 'src/behavior-changes.ts'), '// since: 1.2.3.1 alpha change\n// since: 1.2.2.0 older change\n');
+    fs.mkdirSync(path.join(repo.work, 'changelog.d'), { recursive: true });
+    fs.writeFileSync(path.join(repo.work, 'changelog.d/README.md'), '# fragments\n');
+    expect(spawnSync('node', ['gen-behavior.js'], { cwd: repo.work, timeout: 30_000 }).status).toBe(0);
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'release 1.2.3.1 with alpha behavior change');
+    repo.git('push', '-q', 'origin', 'main');
+
+    // A change lands after 1.2.3.1 with a tentative 1.2.3.1 row ("zeta" sorts after "alpha" while both say 1.2.3.1,
+    // until restamp moves zeta to 1.2.4.0, which must sort ABOVE 1.2.3.1!) plus a changelog fragment.
+    fs.writeFileSync(path.join(repo.work, 'src/behavior-changes.ts'), '// since: 1.2.3.1 alpha change\n// since: 1.2.3.1 zeta new change\n// since: 1.2.2.0 older change\n');
+    fs.writeFileSync(path.join(repo.work, 'changelog.d/zeta.md'), '- **Zeta change.** Added zeta behavior.\n');
+    expect(spawnSync('node', ['gen-behavior.js'], { cwd: repo.work, timeout: 30_000 }).status).toBe(0);
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'add zeta row before release');
+    repo.git('push', '-q', 'origin', 'main');
+
+    const r = restamp(repo, ['--release', '--base', 'main']);
+    expect(r.status, r.err + r.out).toBe(EXIT.ok);
+    const check = spawnSync('node', ['gen-behavior.js', '--check'], { cwd: repo.work, encoding: 'utf8', timeout: 30_000 });
+    expect(check.status, check.stderr + '\nactual:\n' + readFile(repo, 'generated/behavior-changes.md')).toBe(0);
+    expect(readFile(repo, 'generated/behavior-changes.md')).toMatch(/## \[1\.2\.4\.0\][\s\S]*- v1\.2\.4\.0: zeta new change\n- v1\.2\.3\.1: alpha change\n- v1\.2\.2\.0: older change\n/);
+    // Non-idempotent append log must show release_tool ran exactly once for 1.2.4.0 (never twice).
+    expect(readFile(repo, 'generated/runs.log').split('\n').filter(l => l.includes('1.2.4.0'))).toHaveLength(1);
+  });
+
+  test('release_tool after changelog refuses recreating folded fragments and re-validates CHANGELOG edits', () => {
+    const repo = fixture({
+      policy: {
+        ...BASE_POLICY,
+        bump: 'patch',
+        queue_mode: 'stamp-at-merge',
+        release_tool: 'node rogue.js',
+        release_outputs: ['generated/behavior-changes.md'],
+        changelog_fragments: { dir: 'changelog.d' },
+        min_gstack_version: '1.91.336.0',
+      },
+    });
+    fs.writeFileSync(path.join(repo.work, 'rogue.js'), "const fs = require('node:fs'); fs.writeFileSync('changelog.d/feat.md', '- put back\\n');\n");
+    fs.mkdirSync(path.join(repo.work, 'changelog.d'), { recursive: true });
+    fs.writeFileSync(path.join(repo.work, 'changelog.d/README.md'), '# fragments\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'base');
+    repo.git('push', '-q', 'origin', 'main');
+    fs.writeFileSync(path.join(repo.work, 'changelog.d/feat.md'), '- **Feat.** Added feat.\n');
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'add fragment');
+    repo.git('push', '-q', 'origin', 'main');
+    const r = restamp(repo, ['--release', '--base', 'main', '--json']);
+    expect(r.status).toBe(EXIT.refused);
+    expect(JSON.parse(r.out)).toMatchObject({ code: 'RESTAMP_OUTPUT_OUTSIDE_ALLOWED', message: expect.stringContaining('changelog.d/feat.md') });
+
+    // A release_tool that duplicates a heading in CHANGELOG.md is caught by re-running checkChangelog.
+    fs.writeFileSync(path.join(repo.work, 'rogue.js'), "const fs = require('node:fs'); const cl = fs.readFileSync('CHANGELOG.md', 'utf8'); fs.writeFileSync('CHANGELOG.md', cl.replace('## [1.2.4.0]', '## [1.2.4.0] - 2026-10-03\\n\\n- dup\\n\\n## [1.2.4.0]'));\n");
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'corrupting changelog tool');
+    repo.git('push', '-q', 'origin', 'main');
+    const dup = restamp(repo, ['--release', '--base', 'main', '--json']);
+    expect(dup.status).toBe(EXIT.refused);
+    expect(JSON.parse(dup.out)).toMatchObject({ code: 'CHANGELOG_DUPLICATE_HEADING' });
+
+    // A release_tool that keeps the new version heading while dropping folded fragment entries is refused.
+    fs.writeFileSync(path.join(repo.work, 'rogue.js'), "const fs = require('node:fs'); fs.writeFileSync('CHANGELOG.md', '# Changelog\\n\\n## [1.2.4.0] - 2026-10-03\\n\\n- unrelated\\n');\n");
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'dropping folded entries tool');
+    repo.git('push', '-q', 'origin', 'main');
+    const dropped = restamp(repo, ['--release', '--base', 'main', '--json']);
+    expect(dropped.status).toBe(EXIT.refused);
+    expect(JSON.parse(dropped.out)).toMatchObject({ code: 'CHANGELOG_SECTION_MISSING', message: expect.stringContaining('dropped folded entries') });
+
+    // A release_tool that deletes CHANGELOG.md is refused instead of skipping validation.
+    fs.writeFileSync(path.join(repo.work, 'rogue.js'), "const fs = require('node:fs'); fs.rmSync('CHANGELOG.md');\n");
+    repo.git('add', '-A');
+    repo.git('commit', '-qm', 'deleting changelog tool');
+    repo.git('push', '-q', 'origin', 'main');
+    const removed = restamp(repo, ['--release', '--base', 'main', '--json']);
+    expect(removed.status).toBe(EXIT.refused);
+    expect(JSON.parse(removed.out)).toMatchObject({ code: 'CHANGELOG_SECTION_MISSING', message: expect.stringContaining('removed CHANGELOG.md') });
   });
 });

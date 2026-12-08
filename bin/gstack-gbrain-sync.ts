@@ -29,17 +29,22 @@
  * than building a gstack-side daemon.
  */
 
-import { existsSync, statSync, mkdirSync, writeFileSync, readFileSync, unlinkSync, renameSync, realpathSync, readdirSync, appendFileSync } from "fs";
+import { existsSync, statSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, unlinkSync, renameSync, realpathSync, readdirSync, appendFileSync } from "fs";
 import { join, dirname, basename, isAbsolute } from "path";
 import { execSync, spawnSync } from "child_process";
-import { homedir, hostname } from "os";
+import { homedir, hostname, tmpdir } from "os";
 import { createHash } from "crypto";
 
 import "../lib/conductor-env-shim";
 import { detectEngineTier, withErrorContext, canonicalizeRemote } from "../lib/gstack-memory-helpers";
 import {
   constrainSourceId,
+  ensureCodeSourceStrategy,
   ensureSourceRegistered,
+  findCoveringSource,
+  isArchivedSource,
+  listSources,
+  samePath,
   sourcePageCount,
   parseSourcesList,
   readCycleStatus,
@@ -92,6 +97,8 @@ export interface CliArgs {
 interface CodeStageDetail {
   source_id?: string;
   source_path?: string;
+  covering_source_id?: string;
+  covering_source_path?: string;
   page_count?: number | null;
   last_imported?: string;
   status?:
@@ -99,6 +106,7 @@ interface CodeStageDetail {
     | "skipped"
     | "failed"
     | "refused-autopilot"
+    | "refused-archived-pin"
     | "refused-reclone"
     | "refused-egress-receipt"
     | "skipped-policy-read-only"
@@ -240,12 +248,15 @@ export function resolveMemoryIngestSources(
  */
 export function federatedCuratedSourceId(env?: NodeJS.ProcessEnv): string | null {
   const rows = parseSourcesList(execGbrainJson(["sources", "list", "--json"], { baseEnv: env, timeout: 10_000 }));
-  const row = rows.find((r) => (r as { federated?: boolean }).federated === true && isArtifactsSourceRow(r, env));
+  const explicit = (env ?? process.env).GSTACK_BRAIN_SOURCE_ID;
+  const row = rows.find(
+    (r) => (r as { federated?: boolean }).federated === true && (explicit ? r.id === explicit : isArtifactsSourceRow(r, env)),
+  );
   return row?.id ?? null;
 }
 
 /** A source this installation maintains for its curated artifacts (the worktree or the state root). */
-function isArtifactsSourceRow(r: { local_path?: string }, env?: NodeJS.ProcessEnv): boolean {
+function isArtifactsSourceRow(r: { local_path?: string | null }, env?: NodeJS.ProcessEnv): boolean {
   const realOrSelf = (p: string): string => {
     try {
       return realpathSync(p);
@@ -262,32 +273,88 @@ function isArtifactsSourceRow(r: { local_path?: string }, env?: NodeJS.ProcessEn
 }
 
 /**
- * A5 (#2670): after a successful artifacts push, report what gbrain actually
- * holds. A git push is not indexing; a maintained artifacts source with zero
- * pages is the one provably broken state and fails the stage.
+ * A5 (#2670): after an artifacts drain, report what gbrain actually holds. A
+ * git push is not indexing; a maintained artifacts source with zero pages is
+ * the one provably broken state and fails the stage. `lead` says what the
+ * drain did.
  */
-export function brainSyncIndexVerdict(env: NodeJS.ProcessEnv = process.env): { ok: boolean; summary: string } {
+export function brainSyncIndexVerdict(
+  env: NodeJS.ProcessEnv = process.env,
+  lead = "curated artifacts pushed to git",
+): { ok: boolean; summary: string } {
   const raw = execGbrainJson(["sources", "list", "--json"], { baseEnv: env, timeout: 10_000 });
   if (raw === null) {
-    return { ok: true, summary: "curated artifacts pushed to git; gbrain page count unavailable (gbrain sources list failed)" };
+    return { ok: true, summary: `${lead}; gbrain page count unavailable (gbrain sources list failed)` };
   }
   const explicit = env.GSTACK_BRAIN_SOURCE_ID;
   const row = parseSourcesList(raw).find((r) => (explicit ? r.id === explicit : isArtifactsSourceRow(r, env)));
   if (!row?.id) {
-    return { ok: true, summary: "curated artifacts pushed to git (no gbrain artifacts source on this machine, so indexing is not checked here)" };
+    return { ok: true, summary: `${lead} (no gbrain artifacts source on this machine, so indexing is not checked here)` };
   }
   if (typeof row.page_count !== "number") {
-    return { ok: true, summary: `curated artifacts pushed to git; gbrain source ${row.id} did not report a page count` };
+    return { ok: true, summary: `${lead}; gbrain source ${row.id} did not report a page count` };
   }
   if (row.page_count === 0) {
     return {
       ok: false,
-      summary:
-        `curated artifacts pushed to git, but gbrain source ${row.id} has 0 indexed pages. ` +
-        `Fix: gbrain sync --source ${row.id}, then re-run /sync-gbrain`,
+      summary: `${lead}, but gbrain source ${row.id} has 0 indexed pages. Fix: gbrain sync --source ${row.id}, then re-run /sync-gbrain`,
     };
   }
-  return { ok: true, summary: `curated artifacts pushed; gbrain source ${row.id} has ${row.page_count} pages` };
+  return { ok: true, summary: `${lead}; gbrain source ${row.id} has ${row.page_count} pages` };
+}
+
+/**
+ * The brain-sync row (#4418). `gstack-brain-sync --once` exits 0 when its push
+ * fails (the commit is kept and retried), so the row comes from the status the
+ * drain wrote, and only a drain whose status is ok says "pushed". `drain` is
+ * null when this run wrote no status (sync off, or another drain held the lock).
+ */
+export function brainSyncStageVerdict(
+  drain: { status?: unknown; message?: unknown } | null,
+  env: NodeJS.ProcessEnv = process.env,
+): { ok: boolean; warn?: boolean; summary: string } {
+  if (!drain) return brainSyncIndexVerdict(env, "no artifacts drain ran (artifacts sync is off, or another sync held the lock), so nothing was pushed");
+  const status = typeof drain.status === "string" ? drain.status : "unknown";
+  const message = (typeof drain.message === "string" ? drain.message : "").slice(0, 400);
+  const detail = `${status}: ${message || "no message"}; details: gstack-brain-sync --status`;
+  if (status === "ok") return brainSyncIndexVerdict(env);
+  if (status === "idle") return brainSyncIndexVerdict(env, `nothing new to push (${message || "idle"})`);
+  if (status === "held" || status === "collision") {
+    const v = brainSyncIndexVerdict(env, `artifacts not all pushed (${detail})`);
+    return { ...v, warn: v.ok };
+  }
+  return { ok: false, summary: `artifacts not pushed (${detail})` };
+}
+
+/**
+ * The memory row (#4417). gstack-memory-ingest exits 0 when single pages fail
+ * (they are retried next run), so the exit code alone printed OK with every
+ * page refused. The counts decide: a failed page makes the row WARN, and a run
+ * that imported nothing while pages failed is ERR. A source file that could not
+ * be parsed is never retried as an import, so it is a note, not a failure.
+ */
+export function memoryStageVerdict(
+  status: number | null,
+  stderr: string,
+  counts: { written?: unknown; failed?: unknown; parse_failed?: unknown } | null,
+): { ok: boolean; warn?: boolean; summary: string } {
+  const memLines = stderr.split("\n").filter((l) => l.includes("[memory-ingest]"));
+  const errLine = memLines.find((l) => l.includes("[memory-ingest] ERR"));
+  const summary = (errLine || memLines.slice(-1)[0] || "ingest pass complete")
+    .replace(/^.*\[memory-ingest\]\s*/, "")
+    .replace(/^ERR:\s*/, "");
+  if (status !== 0) {
+    return { ok: false, summary: `${summary}${status === null ? " (killed by signal / timeout)" : ` (exit ${status})`}` };
+  }
+  const parseFailed = typeof counts?.parse_failed === "number" ? counts.parse_failed : 0;
+  const failed = Math.max(0, (typeof counts?.failed === "number" ? counts.failed : 0) - parseFailed);
+  const unparsed = parseFailed > 0 ? `; ${parseFailed} source file(s) could not be parsed and were skipped` : "";
+  if (failed === 0) return { ok: true, summary: summary + unparsed };
+  const written = typeof counts?.written === "number" ? counts.written : 0;
+  const first = memLines.find((l) => l.includes("[memory-ingest] FAILED "));
+  const cause = first ? `; first: ${first.replace(/^.*\[memory-ingest\] FAILED\s*/, "").slice(0, 240)}` : "";
+  const line = `${written} imported, ${failed} failed (retried next run; each failure: gstack-memory-ingest --incremental)${cause}${unparsed}`;
+  return written === 0 ? { ok: false, summary: line } : { ok: true, warn: true, summary: line };
 }
 
 export interface MemorySourceSelection {
@@ -686,8 +753,44 @@ export function existingPinnedSourceId(repoPath: string, env?: NodeJS.ProcessEnv
   }
 }
 
+/**
+ * Return the pinned source ID when `.gbrain-source` points to an archived row
+ * registered at `repoPath`. Kept distinct from an absent pin so an archived
+ * legacy pin is never routed to `safeSourcesRemove --confirm-destructive`.
+ */
+function archivedPinnedSourceId(repoPath: string, env?: NodeJS.ProcessEnv): string | null {
+  const sourceId = readPinnedSourceId(repoPath);
+  if (!sourceId) return null;
+  const raw = execGbrainJson<unknown>(["sources", "list", "--json"], { baseEnv: env });
+  if (!raw) return null;
+  const archived = parseSourcesList(raw).find((s) => s.id === sourceId && isArchivedSource(s));
+  if (!archived?.local_path) return null;
+  return samePath(archived.local_path, repoPath) ? sourceId : null;
+}
+
 function resolveCodeSourceId(repoPath: string, env?: NodeJS.ProcessEnv): string {
   return existingPinnedSourceId(repoPath, env) ?? deriveCodeSourceId(repoPath);
+}
+
+/**
+ * Find an already-registered source that strictly covers `repoPath` as a wider
+ * ancestor directory (never an exact match). Checked before destructive legacy
+ * cleanup or code/dream sync so a nested repo/worktree never deletes or walks
+ * a wider parent source outside this repo's checked policy.
+ */
+function findCoveringAncestorSource(
+  repoPath: string,
+  env?: NodeJS.ProcessEnv,
+): { id: string; local_path: string } | null {
+  try {
+    const covering = findCoveringSource(listSources(env), repoPath);
+    if (covering?.id && covering.local_path && !samePath(covering.local_path, repoPath)) {
+      return { id: covering.id, local_path: covering.local_path };
+    }
+  } catch {
+    // Non-fatal: fall through to normal registration which handles CLI failures.
+  }
+  return null;
 }
 
 /**
@@ -788,7 +891,7 @@ export function sourceLocalPath(sourceId: string, env?: NodeJS.ProcessEnv): stri
     { baseEnv: env },
   );
   if (!raw) return null;
-  const found = parseSourcesList(raw).find((s) => s.id === sourceId);
+  const found = parseSourcesList(raw).find((s) => s.id === sourceId && !isArchivedSource(s));
   return found?.local_path ?? null;
 }
 
@@ -872,6 +975,27 @@ export function safeSourcesRemove(sourceId: string, env?: NodeJS.ProcessEnv): Gu
       reason: `autopilot active (${ap.signal}); refusing destructive remove of ${sourceId}. ` +
         `Stop autopilot, then re-run /sync-gbrain.`,
     };
+  }
+  const raw = execGbrainJson<unknown>(["sources", "list", "--json"], { baseEnv: env });
+  if (raw !== null) {
+    const rows = parseSourcesList(raw);
+    const existingRow = rows.find((r) => r.id === sourceId);
+    if (existingRow && isArchivedSource(existingRow)) {
+      return {
+        removed: false,
+        skipped: true,
+        reason: `source "${sourceId}" is archived (72h soft-delete TTL); refusing destructive remove`,
+      };
+    }
+    const decision = decideSourceRemove(sourceId, env, { fetchRows: () => rows });
+    if (!decision.allow) {
+      return { removed: false, skipped: true, reason: decision.reason };
+    }
+    const r = spawnGbrain(
+      ["sources", "remove", sourceId, "--confirm-destructive", ...decision.extraArgs],
+      { baseEnv: env },
+    );
+    return { removed: r.status === 0, skipped: false, reason: decision.reason };
   }
   const decision = decideSourceRemove(sourceId, env);
   if (!decision.allow) {
@@ -1164,7 +1288,7 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   const pinnedSourceId = args.mode === "dry-run"
     ? readPinnedSourceId(root)
     : existingPinnedSourceId(root, gbrainEnv);
-  const sourceId = pinnedSourceId ?? deriveCodeSourceId(root);
+  let sourceId = pinnedSourceId ?? deriveCodeSourceId(root);
 
   // Per-repo trust tier — checked BEFORE the dry-run branch so previews report
   // the refusal honestly instead of claiming they would sync.
@@ -1207,7 +1331,7 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
       duration_ms: 0,
       summary: pinnedSourceId
         ? `would: gbrain sync --strategy code --source ${sourceId} --no-pull; gbrain sources attach ${sourceId}`
-        : `would: gbrain sources add ${sourceId} --path ${root} --federated; gbrain sync --strategy code --source ${sourceId} --no-pull; gbrain sources attach ${sourceId}`,
+        : `would: gbrain sources add ${sourceId} --path ${root} --federated; gbrain sources set-strategy ${sourceId} code; gbrain sync --strategy code --source ${sourceId} --no-pull; gbrain sources attach ${sourceId}`,
       detail: { source_id: sourceId, source_path: root, status: "skipped" },
     };
   }
@@ -1237,6 +1361,20 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   const apEarly = detectAutopilot(gbrainEnv);
   if (apEarly.active) return refusedAutopilot(apEarly.signal);
 
+  if (!pinnedSourceId) {
+    const archivedPin = archivedPinnedSourceId(root, gbrainEnv);
+    if (archivedPin) {
+      return {
+        name: "code",
+        ran: true,
+        ok: false,
+        duration_ms: Date.now() - t0,
+        summary: `refused: pinned source "${archivedPin}" is archived (72h soft-delete TTL). Restore with "gbrain sources restore ${archivedPin}" or remove .gbrain-source before syncing.`,
+        detail: { source_id: archivedPin, source_path: root, status: "refused-archived-pin" },
+      };
+    }
+  }
+
   // Step 0a: Best-effort cleanup of pre-pathhash legacy source (v1.x form).
   // Earlier /sync-gbrain versions registered `gstack-code-<slug>` (no path
   // suffix). On a multi-worktree repo, those collapsed onto a single id
@@ -1247,6 +1385,32 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   // gbrainEnv seeds DATABASE_URL from gbrain's config so this stage works
   // inside Next.js / Prisma / Rails projects with their own .env.local
   // (codex review #7 — bug fix is wider than #1508 as filed).
+  // Before any destructive legacy cleanup or migration, check whether an
+  // existing registered source already covers this repo strictly as an
+  // ancestor (e.g. a workspace parent or main checkout covering a nested
+  // worktree). Skip cleanly without deleting or walking the wider parent tree,
+  // and without writing parent source_id/status:"ok" into shared last_stages.
+  if (!pinnedSourceId) {
+    const coveringAncestor = findCoveringAncestorSource(root, gbrainEnv);
+    if (coveringAncestor) {
+      const pageCount = sourcePageCount(coveringAncestor.id, gbrainEnv);
+      return {
+        name: "code",
+        ran: false,
+        ok: true,
+        duration_ms: Date.now() - t0,
+        summary: `skipped code walk — covered by ancestor source ${coveringAncestor.id} (${coveringAncestor.local_path}, page_count=${pageCount ?? "unknown"}); sync from ${coveringAncestor.local_path} to update`,
+        detail: {
+          source_path: root,
+          covering_source_id: coveringAncestor.id,
+          covering_source_path: coveringAncestor.local_path,
+          page_count: pageCount,
+          status: "skipped",
+        },
+      };
+    }
+  }
+
   const legacyId = deriveLegacyCodeSourceId(root);
   let legacyRemoved = false;
   if (!pinnedSourceId && legacyId !== sourceId) {
@@ -1282,10 +1446,40 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   // belongs to the user: its realpath was checked above, so never remove/add it
   // merely because the registered spelling differs (e.g. a symlinked checkout).
   let registered = false;
+  let reusedCoveringSource: string | null = null;
+  let forcedCodeOnly = false;
   if (!pinnedSourceId) {
     try {
-      const result = await ensureSourceRegistered(sourceId, root, { federated: true, env: gbrainEnv });
+      const result = await ensureSourceRegistered(sourceId, root, {
+        federated: true,
+        strategy: "code",
+        allowUrlStrategyPromotion: args.allowReclone,
+        env: gbrainEnv,
+      });
       registered = result.changed;
+      forcedCodeOnly = result.forced_code_only === true;
+      if (result.reused_covering_source && result.source_id) {
+        reusedCoveringSource = result.source_id;
+        sourceId = result.source_id;
+        if (result.covering_scope === "ancestor") {
+          const coveringPath = result.state.registered_path ?? root;
+          const pageCount = sourcePageCount(sourceId, gbrainEnv);
+          return {
+            name: "code",
+            ran: false,
+            ok: true,
+            duration_ms: Date.now() - t0,
+            summary: `skipped code walk — covered by ancestor source ${sourceId} (${coveringPath}, page_count=${pageCount ?? "unknown"}); sync from ${coveringPath} to update`,
+            detail: {
+              source_path: root,
+              covering_source_id: sourceId,
+              covering_source_path: coveringPath,
+              page_count: pageCount,
+              status: "skipped",
+            },
+          };
+        }
+      }
     } catch (err) {
       return {
         name: "code",
@@ -1293,6 +1487,25 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
         ok: false,
         duration_ms: Date.now() - t0,
         summary: `source registration failed: ${(err as Error).message}`,
+        detail: { source_id: sourceId, source_path: root, status: "failed" },
+      };
+    }
+  } else if (
+    pinnedSourceId === deriveCodeSourceId(root) ||
+    pinnedSourceId === legacyId ||
+    pinnedSourceId === pathOnlyHashLegacyId
+  ) {
+    // Reconcile verified gstack-derived code pins for this checkout from
+    // pre-set-strategy syncs without replacing the pin or touching operator-owned sources.
+    try {
+      ensureCodeSourceStrategy(pinnedSourceId, gbrainEnv, root);
+    } catch (err) {
+      return {
+        name: "code",
+        ran: true,
+        ok: false,
+        duration_ms: Date.now() - t0,
+        summary: `source strategy persistence failed: ${(err as Error).message}`,
         detail: { source_id: sourceId, source_path: root, status: "failed" },
       };
     }
@@ -1425,7 +1638,7 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   // wipe pages when sync silently no-op'd. This is the codex-review-flagged
   // safety: register → sync → verify → THEN delete.
   let hostnameLegacyRemoved = false;
-  if (migration.kind === "pending-cleanup" && pageCount !== null && pageCount > 0) {
+  if (migration.kind === "pending-cleanup" && sourceId !== migration.oldId && pageCount !== null && pageCount > 0) {
     hostnameLegacyRemoved = removeOrphanedSource(migration.oldId, gbrainEnv);
     if (hostnameLegacyRemoved && !args.quiet) {
       console.error(`[sync:code] hostname-fold migration: removed legacy ${migration.oldId} after new source sync verified (page_count=${pageCount})`);
@@ -1433,11 +1646,13 @@ async function runCodeImport(args: CliArgs): Promise<StageResult> {
   }
 
   const legacyParts: string[] = [];
+  if (reusedCoveringSource) legacyParts.push(`reused existing source ${reusedCoveringSource}`);
+  if (forcedCodeOnly) legacyParts.push("strategy=code alongside prior imports");
   if (legacyRemoved) legacyParts.push(`removed legacy ${legacyId}`);
   if (migration.kind === "renamed") legacyParts.push(`renamed ${migration.oldId}→${migration.newId}`);
   if (hostnameLegacyRemoved) legacyParts.push(`removed pre-hostname-fold ${migration.kind === "pending-cleanup" ? migration.oldId : ""}`);
   const legacyNote = legacyParts.length > 0 ? `, ${legacyParts.join(", ")}` : "";
-  const baseSummary = `${registered ? "registered + " : ""}synced ${sourceId} (page_count=${pageCount ?? "unknown"}${legacyNote})`;
+  const baseSummary = `${registered && !reusedCoveringSource ? "registered + " : ""}synced ${sourceId} (page_count=${pageCount ?? "unknown"}${legacyNote})`;
 
   if (attach.status !== 0) {
     const reason = (attach.stderr || attach.stdout || "").trim().split("\n").pop() || `exit ${attach.status}`;
@@ -1634,36 +1849,27 @@ function runMemoryIngest(args: CliArgs, previous: SyncState, consent: Transcript
     process.env.GSTACK_SYNC_MEMORY_TIMEOUT_MS,
     "GSTACK_SYNC_MEMORY_TIMEOUT_MS",
   );
+  // D6: the child's [memory-ingest] stderr lines carry the summary and any
+  // system error; its counts (GSTACK_INGEST_RESULT_FILE) decide whether pages
+  // failed, since per-page failures exit 0 (#4417).
+  const resultFile = join(mkdtempSync(join(tmpdir(), "gstack-ingest-result-")), "result.json");
+  childEnv.GSTACK_INGEST_RESULT_FILE = resultFile;
   const result = spawnSync(process.execPath, ingestArgs, {
     encoding: "utf-8",
     timeout: memoryTimeoutMs,
     env: childEnv,
   });
+  let counts: { written?: unknown; failed?: unknown } | null = null;
+  try {
+    counts = JSON.parse(readFileSync(resultFile, "utf-8"));
+  } catch {}
+  rmSync(dirname(resultFile), { recursive: true, force: true });
 
-  // D6: parse [memory-ingest] lines from the child's stderr. ERR-prefixed
-  // lines indicate a system-level failure (gbrain crashed or CLI missing)
-  // and the child exits non-zero. Per-file failures are summarized in the
-  // last non-ERR [memory-ingest] line but do NOT make the verdict ERR.
-  const stderrLines = (result.stderr || "").split("\n");
-  const memLines = stderrLines.filter((l) => l.includes("[memory-ingest]"));
-  const errLine = memLines.find((l) => l.includes("[memory-ingest] ERR"));
-  const lastMemLine = memLines.slice(-1)[0];
-  const rawSummary = errLine || lastMemLine || "ingest pass complete";
-  // Strip the "[memory-ingest] " prefix and any leading "ERR: " for cleaner
-  // verdict output. The orchestrator's own formatStage will prefix with OK/ERR.
-  const summary = rawSummary
-    .replace(/^.*\[memory-ingest\]\s*/, "")
-    .replace(/^ERR:\s*/, "");
-
-  const ok = result.status === 0;
   return {
     name: "memory",
     ran: true,
-    ok,
     duration_ms: Date.now() - t0,
-    summary: ok
-      ? summary
-      : `${summary}${result.status === null ? " (killed by signal / timeout)" : ` (exit ${result.status})`}`,
+    ...memoryStageVerdict(result.status, result.stderr || "", counts),
     memory_sources: selected,
     transcript_consent: consentRecord,
   };
@@ -1708,12 +1914,24 @@ function runBrainSyncPush(args: CliArgs): StageResult {
     : ["ignore", "inherit", "inherit"];
 
   spawnSync(discover.cmd, discover.argv, { stdio, timeout: 60 * 1000, shell: discover.shell });
+  const statusPath = join(GSTACK_HOME, ".brain-sync-status.json");
+  const statusStamp = () => (existsSync(statusPath) ? `${statSync(statusPath).mtimeMs}:${readFileSync(statusPath, "utf-8")}` : null);
+  const before = statusStamp();
   const result = spawnSync(once.cmd, once.argv, { stdio, timeout: 60 * 1000, shell: once.shell });
 
   if (result.status !== 0) {
     return { name: "brain-sync", ran: true, ok: false, duration_ms: Date.now() - t0, summary: `gstack-brain-sync exited ${result.status}` };
   }
-  return { name: "brain-sync", ran: true, duration_ms: Date.now() - t0, ...brainSyncIndexVerdict() };
+  let drain: { status?: unknown; message?: unknown } | null = null;
+  const after = statusStamp();
+  if (after !== null && after !== before) {
+    try {
+      drain = JSON.parse(readFileSync(statusPath, "utf-8"));
+    } catch {
+      drain = { status: "unknown", message: `${statusPath} is unreadable` };
+    }
+  }
+  return { name: "brain-sync", ran: true, duration_ms: Date.now() - t0, ...brainSyncStageVerdict(drain) };
 }
 
 /**
@@ -1812,6 +2030,18 @@ export async function runDream(args: CliArgs): Promise<StageResult> {
     // code-callers/code-callees for this worktree. Falls back to plain `dream`
     // only when we can't derive the source id (not in a git repo).
     const root = repoRoot();
+    if (root && !existingPinnedSourceId(root, gbrainEnv)) {
+      const coveringAncestor = findCoveringAncestorSource(root, gbrainEnv);
+      if (coveringAncestor) {
+        return {
+          name: "dream",
+          ran: false,
+          ok: true,
+          duration_ms: Date.now() - t0,
+          summary: `skipped — covered by ancestor source ${coveringAncestor.id} (${coveringAncestor.local_path}); run --dream from ${coveringAncestor.local_path}`,
+        };
+      }
+    }
     const sourceId = root ? resolveCodeSourceId(root, gbrainEnv) : null;
     // A7 (#2783): the call graph needs only the resolve_symbol_edges phase. A
     // full `gbrain dream` runs every maintenance phase, LLM ones included
@@ -2252,7 +2482,8 @@ async function main(): Promise<void> {
     // incremental sync never pays a doctor subprocess). Explicit --dream forces.
     let cycle: CycleStatus | null = null;
     let cycleWhy = "not in a git repo";
-    if (!args.dream && args.mode === "full" && !args.noDream && !args.noCode) {
+    const codeCoveredByAncestor = stages.find((s) => s.name === "code")?.detail?.covering_source_id;
+    if (!args.dream && args.mode === "full" && !args.noDream && !args.noCode && !codeCoveredByAncestor) {
       const root = repoRoot();
       const gbrainEnv = buildGbrainEnv({ announce: !args.quiet });
       const read = root ? readCycleStatus(resolveCodeSourceId(root, gbrainEnv), gbrainEnv) : { status: "unknown" as const };

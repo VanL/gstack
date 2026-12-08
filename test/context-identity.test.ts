@@ -30,12 +30,8 @@ function bashBlockAfter(skillFile: string, heading: string, contains?: string): 
   throw new Error(`${skillFile}: no bash block after ${heading}`);
 }
 
-const SAVE_PATH_BLOCK = bashBlockAfter('context-save/SKILL.md', '### Step 4: Write saved-context file').replace(
-  'TIMESTAMP=$(date +%Y%m%d-%H%M%S)',
-  'TIMESTAMP="$TEST_TIMESTAMP"',
-);
-const STAMP_BLOCK = bashBlockAfter('context-save/SKILL.md', '### Step 4: Write saved-context file', '--stamp-checkpoint');
-const RESTORE_BLOCK = bashBlockAfter('context-restore/SKILL.md', '### Step 1: Find saved contexts');
+const SAVE_BLOCK = bashBlockAfter('context-save/SKILL.md', '### Step 2: Save and stamp in one call', 'gstack-context-checkpoint save');
+const RESTORE_BLOCK = bashBlockAfter('context-restore/SKILL.md', '### Step 1: Find saved contexts', 'gstack-context-checkpoint restore');
 
 let tmp: string;
 let home: string;
@@ -66,15 +62,16 @@ function repo(name: string, origin?: string): string {
   return dir;
 }
 
-/** The context-save flow: path block, the agent's Write, then the stamp block. */
+/** The context-save flow: single-call save + stamp extracted from context-save/SKILL.md. */
 function save(cwd: string, title: string, timestamp: string, branch = 'main', extra: Record<string, string> = {}): string {
-  const paths = sh(SAVE_PATH_BLOCK, cwd, { TITLE_RAW: title, TEST_TIMESTAMP: timestamp });
-  expect(paths.status).toBe(0);
-  const file = paths.stdout.match(/^FILE=(.+)$/m)![1];
-  fs.writeFileSync(file, `---\nstatus: in-progress\nbranch: ${branch}\ntimestamp: ${timestamp}\n---\n\n## Working on: ${title}\n`);
-  const stamp = sh(STAMP_BLOCK.replace('FILE="<the FILE path printed above>"', `FILE=${JSON.stringify(file)}`), cwd, extra);
-  expect(stamp.stdout).toContain('STAMPED');
-  return file;
+  const body = `---\nstatus: in-progress\nbranch: ${branch}\ntimestamp: ${timestamp}\n---\n\n## Working on: ${title}`;
+  const bodyFile = path.join(tmp, `body-${Date.now()}-${Math.random().toString(36).slice(2)}.md`);
+  fs.writeFileSync(bodyFile, body);
+  const script = SAVE_BLOCK.replace('<the FILE path printed above>', bodyFile);
+  const res = sh(script, cwd, { TITLE_RAW: title, GSTACK_CHECKPOINT_TIMESTAMP: timestamp, ...extra });
+  expect(res.status, res.stderr).toBe(0);
+  expect(res.stdout).toContain('STAMPED');
+  return res.stdout.match(/^FILE=(.+)$/m)![1];
 }
 
 function restore(cwd: string, branch = 'main') {
@@ -353,8 +350,9 @@ describe('context-restore offers newer checkpoints it used to skip (#3065)', () 
       const sibling = repo('elsewhere', 'git@github.com:acme/elsewhere.git');
       const outside = save(sibling, 'sibling work', '20261002-100000');
       const below = save(pkg, 'pkg feature', '20261001-100000');
-      expect(restore(mono).out).not.toContain(outside);
-      expect(restore(mono).lines).toContain(`BELOW_CWD ${below}`);
+      const r = restore(mono);
+      expect(r.out).not.toContain(outside);
+      expect(r.lines).toContain(`BELOW_CWD ${below}`);
 
       // 200 newer checkpoints of another project push the below-cwd one out of the read window.
       const dir = path.dirname(outside);

@@ -69,7 +69,7 @@ describe('manual /codex modes (#3098)', () => {
 describe('gstack outside reviews use the same precedence', () => {
   test('rendered gates pass their default to run-with-timeout --effort', () => {
     for (const [rel, def] of [['autoplan/sections/ceo-phase.md', 'high'], ['plan-eng-review/sections/review-sections.md', 'high'],
-      ['review/sections/adversarial.md', 'high'], ['design-consultation/sections/proposal-and-preview.md', 'medium']] as const) {
+      ['ship/sections/adversarial.md', 'high'], ['design-consultation/sections/proposal-and-preview.md', 'medium']] as const) {
       const text = read(rel);
       expect(text, rel).not.toContain('check-effort');
       const dispatches = text.split('\n').filter(line => /run-with-timeout (--effort \w+ )?\d+ codex (exec|review)\b/.test(line));
@@ -79,6 +79,18 @@ describe('gstack outside reviews use the same precedence', () => {
         expect(line, rel).not.toContain('model_reasoning_effort');
       }
     }
+  });
+
+  test('/review passes its default to gstack-outside-voice --effort, which resolves the same precedence', () => {
+    const text = read('review/sections/edge-case-audit.md');
+    expect(text).not.toContain('check-effort');
+    const runs = text.split('\n').filter(line => /gstack-outside-voice" run --runner codex-cli\b/.test(line));
+    expect(runs.length).toBe(2);
+    for (const line of runs) {
+      expect(line).toContain('--effort high ');
+      expect(line).not.toContain('model_reasoning_effort');
+    }
+    expect(read('lib/outside-voice-runner.ts')).toContain("runScriptSync(probe, ['check-effort', req.effort]");
   });
 
   const fakeBin = path.join(TMP, 'bin');
@@ -125,8 +137,12 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"SCORE: 8"}
     read(`codex/sections/${mode}.md`).split('\n').filter(line => /run-with-timeout --user-invoked --effort \w+ --request-effort '<effort-level>' \d+ codex /.test(line))
       .map(line => ({ mode, line: line.trim().split(' | tee ')[0] })));
 
-  test('all five rendered /codex dispatches carry the request level to the probe, over env and codex_effort', () => {
-    expect(FENCES.length).toBe(5);
+  test('all four rendered /codex dispatches carry the request level to the probe, over env and codex_effort', () => {
+    expect(FENCES.length).toBe(4);
+    const dispatches = (['review-mode', 'challenge-mode', 'consult-mode'] as const).flatMap(mode =>
+      read(`codex/sections/${mode}.md`).split('\n').filter(line => /run-with-timeout\b.*\bcodex (exec|review)\b/.test(line)));
+    expect(dispatches.length).toBe(FENCES.length);
+    expect(dispatches.filter(line => /\bcodex review\b/.test(line))).toEqual([]);
     const state = path.join(TMP, 'state-codex-request-effort');
     fs.mkdirSync(state, { recursive: true });
     fs.writeFileSync(path.join(state, 'config.yaml'), 'codex_effort: low\n');

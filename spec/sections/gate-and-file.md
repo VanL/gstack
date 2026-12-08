@@ -55,9 +55,9 @@ bun --no-env-file --config=/dev/null ~/.claude/skills/gstack/lib/redact-audit-lo
 ### Phase 4.5b: Fail-closed redaction (PRECEDES dispatch)
 
 The scan covers ~30 secret/PII/legal patterns across 3 tiers (HIGH credentials
-block; MEDIUM PII/legal/internal confirm via AskUserQuestion; LOW surfaces). Full
-taxonomy: `lib/redact-patterns.ts` or `/cso`. Run it on the EXACT spec bytes
-before dispatching to the outside reviewer:
+block; MEDIUM PII/legal/internal confirm via AskUserQuestion; LOW surfaces).
+Full taxonomy: `lib/redact-patterns.ts`. Run it on the EXACT spec bytes before
+dispatching to the outside reviewer:
 
 #### Redaction scan — pre-codex (the spec body)
 
@@ -86,11 +86,11 @@ case "$REDACT_CODE" in
     exit 2 ;;
   3)
     printf '%s\n' "$REDACT_JSON"
-    rm -f "$REDACT_FILE"
+    rm "$REDACT_FILE"
     echo 'HIGH redaction finding: outside dispatch and downstream persistence blocked. Redact at source and rescan; no skip.' >&2
     exit 3 ;;
   *)
-    rm -f "$REDACT_FILE"
+    rm "$REDACT_FILE"
     echo "Redaction scan failed (exit $REDACT_CODE); refusing outside dispatch and downstream persistence." >&2
     exit 1 ;;
 esac
@@ -114,7 +114,7 @@ Branch on `$REDACT_CODE`:
 After the approved sink consumes the file, or when the user cancels, clean up (never before dispatch reads the scanned bytes):
 
 ```bash
-rm -f "$REDACT_FILE"
+rm "$REDACT_FILE"
 ```
 
 Guardrail, not airtight enforcement — direct `gh`/`git` bypass it; it catches accidents.
@@ -173,10 +173,9 @@ fi
 
 _REPO_ROOT=$(git rev-parse --show-toplevel) || { echo 'ERROR: not in a git repo' >&2; exit 1; }
 _OUTSIDE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gstack-outside.XXXXXXXX") || exit 1
-trap 'rm -rf "$_OUTSIDE_TMP"' EXIT
+trap 'rm -r "$_OUTSIDE_TMP"' EXIT
 _OUTSIDE_INPUT="$_OUTSIDE_TMP/prompt"
 cat -- '<prepared-prompt-file>' >"$_OUTSIDE_INPUT" || exit 1
-
 _CODEX_PROBE="$HOME/.claude/skills/gstack/bin/gstack-codex-probe"
 export _CODEX_DEADLINE=$(($(date +%s)+120)); _CODEX_OUT=$("$_CODEX_PROBE" role-ready exec) || exit $?
 _CODEX_SEL=$(echo "$_CODEX_OUT" | sed -n 's/^CODEX_SEL: //p')
@@ -274,12 +273,25 @@ APPROACH_FILE="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.gstack/tmp/<
 POST_OUT=$(~/.claude/skills/gstack/bin/gstack-post issue-create --title-file "$TITLE_FILE" --body-file "$REDACT_FILE"); POST_CODE=$?
 printf '%s\n' "$POST_OUT"
 [ "$POST_CODE" = 0 ] || { echo "Not filed (gstack-post exit $POST_CODE)." >&2; exit "$POST_CODE"; }
-ISSUE_URL=$(printf '%s\n' "$POST_OUT" | grep -m1 -E '^https?://')
-ISSUE_NUMBER=$(echo "$ISSUE_URL" | sed -E 's|.*/issues/([0-9]+)$|\1|')
-echo "Filed: $ISSUE_URL (ISSUE_NUMBER: $ISSUE_NUMBER)"
-[ -s "$APPROACH_FILE" ] && ~/.claude/skills/gstack/bin/gstack-decision-log "$(jq -cn --arg n "$ISSUE_NUMBER" --rawfile t "$TITLE_FILE" --rawfile a "$APPROACH_FILE" \
-  '{decision: ("Spec filed #" + $n + ": " + ($t | rtrimstr("\n"))), rationale: ($a | rtrimstr("\n")), scope: "issue", issue: $n, source: "skill", confidence: 7}')" 2>/dev/null || true
-rm -f "$APPROACH_FILE"
+case "$POST_OUT" in
+  *HOST_PUBLISH:*)
+    echo "Capy hand-off pending (not filed yet — hand the printed title-file, body-file, and repo= to the user or work owner; pending files preserved)."
+    ISSUE_URL=""
+    ISSUE_NUMBER=""
+    ;;
+  *)
+    ISSUE_URL=$(printf '%s\n' "$POST_OUT" | grep -m1 -E '^https?://')
+    ISSUE_NUMBER=$(echo "$ISSUE_URL" | sed -E 's|.*/issues/([0-9]+)$|\1|')
+    ISSUE_REPO=$(printf '%s\n' "$ISSUE_URL" | sed -E 's|^https?://[^/]+/||; s|/-/issues/[0-9]+$||; s|/issues/[0-9]+$||' | tr A-Z a-z)
+    ORIGIN_REPO=$(git remote get-url origin 2>/dev/null | sed -E 's|^git@[^:]+:||; s|^ssh://[^/]+/||; s|^https?://[^/]+/||; s|/$||; s|\.git$||; s|/$||' | tr A-Z a-z)
+    echo "Filed: $ISSUE_URL (ISSUE_NUMBER: $ISSUE_NUMBER)"
+    if [ -n "$ISSUE_NUMBER" ] && [ -n "$ORIGIN_REPO" ] && [ "$ISSUE_REPO" = "$ORIGIN_REPO" ] && [ -s "$APPROACH_FILE" ]; then
+      ~/.claude/skills/gstack/bin/gstack-decision-log "$(jq -cn --arg n "$ISSUE_NUMBER" --rawfile t "$TITLE_FILE" --rawfile a "$APPROACH_FILE" \
+        '{decision: ("Spec filed #" + $n + ": " + ($t | rtrimstr("\n"))), rationale: ($a | rtrimstr("\n")), scope: "issue", issue: $n, source: "skill", confidence: 7}')" 2>/dev/null || true
+    fi
+    rm "$APPROACH_FILE" 2>/dev/null || :
+    ;;
+esac
 ```
 
 Exit 1 (HIGH): do NOT file; rotate and redact at source, no skip. Exit 2 (MEDIUM): ask
@@ -288,14 +300,44 @@ per printed `RULE:` line exactly as in the 4.5b disposition (auto-redact rewrite
 is, rerun the block with `--confirm <confirm-token>` after `--body-file "$REDACT_FILE"`.
 Any edit needs a new scan, so the token no longer applies. Exit 3: `gh` failed; report it.
 
-The last line records the spec as a durable, issue-scoped cross-session decision so a future session (or `/ship` closing the issue) inherits the core approach and why, not just the issue link. Non-interactive, best-effort (`|| true`). The approach file holds the one core approach/decision the spec settled. Only fires when the issue was actually filed.
+The last line records the spec as a durable, issue-scoped cross-session decision so a future session (or `/gstack-ship` closing the issue) inherits the core approach and why, not just the issue link. Non-interactive, best-effort (`|| true`). The approach file holds the one core approach/decision the spec settled. Only fires when the issue was actually filed.
 
 If `gh` is not available, print: "`gh` not authenticated — title and body below
 for paste into https://github.com/{owner}/{repo}/issues/new with zero
 reformatting needed." Then emit the rendered title + body.
 
+**Filing into another repository your team owns (GitHub-origin checkouts).**
+`gstack-post issue-create` routes to `gh` when the checkout's `origin` is GitHub
+(on a GitLab-origin checkout it invokes `glab` against `origin` and ignores `GH_REPO`,
+so do not use this route from a GitLab checkout). On GitHub, `gh` honors `GH_REPO` and
+`gh repo set-default` (exiting `3` when `gh` fails or cannot resolve a repository). To
+file from a GitHub product checkout into a separate tracker repository your team owns,
+pass `GH_REPO=<owner>/<repo>` on the invocation (for example,
+`GH_REPO=acme/tracker ~/.claude/skills/gstack/bin/gstack-post issue-create --title-file "$TITLE_FILE" --body-file "$REDACT_FILE"`;
+add `--repo-visibility public` when filing from a private checkout into a public tracker
+so findings are reported as public-repo exposure, and keep the same `GH_REPO=<owner>/<repo>`
+on any `--confirm <token>` rerun because the confirmation token binds to `origin` rather
+than `GH_REPO`). When the returned URL targets another repository than `origin`, the
+filing block above skips the product-scoped `gstack-decision-log` entry (preventing bare
+issue-number collisions in the product checkout). In the archive block below, pass the
+returned URL directly as `<url>` and leave `<issue-number>` empty (so `spec_issue_url`
+keeps the tracker URL without looking up the bare number in the product checkout), and
+use a repository-qualified reference (`Closes <owner>/<repo>#<number>`) instead of bare
+`Closes #<number>` so merging a product PR never closes an unrelated product issue with
+the same number. If `gh` cannot publish there (exit `3`: unauthenticated, missing
+repository access, or unresolved repository), report the error and emit the rendered title
+and body for pasting into `https://github.com/<owner>/<repo>/issues/new`. On Capy
+(`GSTACK_CAPY=1`), `gstack-post` writes the checked title and body files locally and
+prints `HOST_PUBLISH:` with `repo=<owner>/<repo>` (exit `0`, without calling `gh` to
+write; it still resolves the target with `gh repo view` and exits `3` if that read
+fails). The `case "$POST_OUT"` branch in the filing block stops before `Filed:`,
+`gstack-decision-log`, and `rm "$APPROACH_FILE"` so pending files stay intact; leave
+`<issue-number>` and `<url>` empty in the archive, and because Capy has no GitHub
+issue tool, hand the printed `title-file`, `body-file`, and target `repo=<owner>/<repo>`
+to the user or whoever owns the work.
+
 **Capture `$ISSUE_NUMBER`** — it goes in the archive frontmatter (next step) and
-is consumed by `/ship` for auto-close.
+is consumed by `/gstack-ship` for auto-close.
 
 #### Archive the spec (always, local by default)
 
@@ -317,15 +359,17 @@ their files, never expanded by the shell.
 
 Resolve the archive path via the existing `gstack-paths` helper (handles
 `GSTACK_HOME`, `CLAUDE_PLUGIN_DATA`, Windows fallback). Substitute the printed file
-names and the filed issue number for `<issue-number>` (digits, or empty when no
-issue was filed):
+names, the filed issue number for `<issue-number>` (digits for a same-repo issue, or
+empty when no issue was filed or when filed into a separate tracker repository), and the
+filed URL for `<url>` (empty when none was filed):
 
 ```bash
 REDACT_FILE="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.gstack/tmp/<redact-file-name>"
 TITLE_FILE="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.gstack/tmp/<title-file-name>"
 [ -s "$REDACT_FILE" ] && [ -s "$TITLE_FILE" ] || { echo "Not archived: $REDACT_FILE or $TITLE_FILE is missing or empty." >&2; exit 1; }
 ISSUE_NUMBER=<issue-number>
-ISSUE_URL=$([ -n "$ISSUE_NUMBER" ] && gh issue view "$ISSUE_NUMBER" --json url -q .url 2>/dev/null)
+ISSUE_URL="<url>"
+case "$ISSUE_URL" in ''|'<'*) ISSUE_URL=$([ -n "$ISSUE_NUMBER" ] && gh issue view "$ISSUE_NUMBER" --json url -q .url 2>/dev/null) ;; esac
 GSTACK_STATE_ROOT=$(~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT); : "${GSTACK_STATE_ROOT:?gstack-paths failed; reinstall with ./setup or /gstack-upgrade}"
 SLUG=$(~/.claude/skills/gstack/bin/gstack-slug --get SLUG)
 ARCHIVE_DIR="$GSTACK_STATE_ROOT/projects/$SLUG/specs"
@@ -347,7 +391,7 @@ ARCHIVE_PATH="$ARCHIVE_DIR/$ARCHIVE_NAME"
   printf '\n'
   cat "$REDACT_FILE"
 } > "$ARCHIVE_PATH.tmp"
-mv "$ARCHIVE_PATH.tmp" "$ARCHIVE_PATH" && rm -f "$TITLE_FILE"
+mv "$ARCHIVE_PATH.tmp" "$ARCHIVE_PATH" && rm "$TITLE_FILE"
 echo "Archived: $ARCHIVE_PATH (SLUG_TITLE: $SLUG_TITLE)"
 ```
 
@@ -439,7 +483,7 @@ followed by the coordinator contract every lane inherits word for word
 
 ## Coordinator contract (inherited by every lane)
 
-Merge conditions. A lane's PR merges only when: the required gate lanes are green on the stamped tree or the tree receipt says `gate-reuse: eligible`; `gstack-lane-check` reports `clear` for its planned files against every other open lane; the PR body opens with the `gstack-ship-receipt` block; and the coordinator, not the lane, says merge. A lane never merges, rebases another lane, or force-pushes.
+Merge conditions. A lane's PR merges only when: the required gate lanes are green on the stamped tree or the tree receipt says `gate-reuse: eligible`; `gstack-lane-check` reports `clear` for its planned files against every other open lane; the PR body carries the `gstack-ship-receipt` block in its Agent notes section; and the coordinator, not the lane, says merge. A lane never merges, rebases another lane, or force-pushes.
 
 Behavior-change notices. Every user-visible behavior change outside the plan's own items is listed in the PR body under `## Behavior changes` with the file, the old behavior and the new one, before the review starts. An omitted change found in review is a CRITICAL finding, whatever its size.
 
@@ -462,7 +506,8 @@ echo "Follow with: cd $SPAWN_PATH && claude --resume"
 ```
 
 Update archive frontmatter with `spec_worktree_path: $SPAWN_PATH` and
-`spec_executed: true` (atomic re-write).
+`spec_executed: true` (atomic re-write). When the worktree was created, also set
+`spec_branch: $SPAWN_BRANCH`: /gstack-ship matches the archive by the branch it ships from.
 
 **Stash restore safety (when B path was chosen):** Do NOT auto-restore inline
 — the spawned agent may take hours. Instead print: "Stash preserved as

@@ -17,12 +17,14 @@ import { readPidStartTime, readPidCmdline } from './xvfb';
 import { writeSecureFile, mkdirSecure } from './file-permissions';
 import { resolveConfig, ensureStateDir, readVersionHash, isPairAgentEnabled, resolveChromiumProfile } from './config';
 import { resolveProxy, computeConfigHash, explicitDirect, ProxyConfigError, PROXY_TROUBLESHOOTING } from './proxy-config';
+import { publicOnlyFromEnv, PublicOnlyConfigError } from './public-only';
 import { redactProxyUrl } from './proxy-redact';
 import { spawnTerminalAgent, bunChildFlags } from './terminal-agent-control';
 import { profileOwner, ensureProjectProfile, runProfilesCommand } from './chromium-profiles';
 // Zero side effects on import (documented invariant in token-registry.ts) —
 // safe to pull the shared pairing default into the CLI.
 import { DEFAULT_PAIR_SCOPES } from './token-registry';
+import { chooseSession, extractSession, systemProcLookup } from './session-name';
 
 const config = resolveConfig();
 const IS_WINDOWS = process.platform === 'win32';
@@ -196,6 +198,8 @@ interface ServerState {
   proxyBypass?: string;
   /** #3440: started with BROWSE_PROXY_URL=direct where that bypasses the system proxy settings. */
   proxyDirect?: boolean;
+  /** #4812: started in public-only mode. */
+  publicOnly?: boolean;
   /** Xvfb child PID for cleanup on disconnect. */
   xvfbPid?: number;
   xvfbStartTime?: string;
@@ -401,6 +405,10 @@ export async function reapRecordedChromium(state: {
   }
   if (isProcessAlive(pid)) {
     safeKill(pid, 'SIGKILL');
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline && isProcessAlive(pid)) {
+      await new Promise(r => setTimeout(r, 50));
+    }
   }
 }
 
@@ -522,12 +530,18 @@ export function proxyMismatchLines(flags: GlobalFlags, state: ServerState, env: 
  * The server env for this invocation's resolved proxy (#915); empty when
  * direct, except BROWSE_PROXY_URL=direct where that bypasses the system proxy
  * settings (#3440), so a daemon start or auto-restart carries the opt-out the
- * session's hash was computed from.
+ * session's hash was computed from. The resolved URL already carries any
+ * BROWSE_PROXY_USER/PASS, so those are blanked for the daemon, which inherits
+ * this environment and would otherwise see the creds twice (#3457).
  */
-function proxyServerEnv(flags: Partial<Pick<GlobalFlags, 'proxyUrl' | 'proxySource' | 'proxyBypass' | 'explicitDirect'>> | null | undefined): Record<string, string> {
-  if (!flags?.proxyUrl) return flags?.explicitDirect ? { BROWSE_PROXY_URL: 'direct' } : {};
+function proxyServerEnv(flags: Partial<Pick<GlobalFlags, 'proxyUrl' | 'proxySource' | 'proxyBypass' | 'explicitDirect' | 'publicOnly' | 'trustedUpstream'>> | null | undefined): Record<string, string> {
+  const publicOnly = flags?.publicOnly ? { BROWSE_PUBLIC_ONLY: '1', ...(flags.trustedUpstream ? { BROWSE_PUBLIC_ONLY_UPSTREAM: 'trusted' } : {}) } : {};
+  if (!flags?.proxyUrl) return { ...(flags?.explicitDirect ? { BROWSE_PROXY_URL: 'direct' } : {}), ...publicOnly };
   return {
+    ...publicOnly,
     BROWSE_PROXY_URL: flags.proxyUrl,
+    BROWSE_PROXY_USER: '',
+    BROWSE_PROXY_PASS: '',
     ...(flags.proxySource ? { BROWSE_PROXY_SOURCE: flags.proxySource } : {}),
     ...(flags.proxyBypass ? { BROWSE_PROXY_BYPASS: flags.proxyBypass } : {}),
   };
@@ -559,7 +573,7 @@ export function buildRestartEnv(
  * the same port, watchdog setting, proxy and config hash. Pure + exported for tests.
  */
 export function buildHeadedServerEnv(
-  globalFlags: Pick<GlobalFlags, 'proxyUrl' | 'configHash' | 'explicitDirect'> & Partial<Pick<GlobalFlags, 'proxySource' | 'proxyBypass'>>,
+  globalFlags: Pick<GlobalFlags, 'proxyUrl' | 'configHash' | 'explicitDirect'> & Partial<Pick<GlobalFlags, 'proxySource' | 'proxyBypass' | 'publicOnly' | 'trustedUpstream'>>,
 ): Record<string, string> {
   return {
     BROWSE_HEADED: '1',
@@ -933,6 +947,7 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     // hint. No silent restart — that would drop tab state, cookies, and
     // logged-in sessions without warning.
     if (desiredHash && state.configHash && state.configHash !== desiredHash) {
+      refusePublicOnlyMismatch(state, flags);
       const proxyLines = flags && proxyMismatchLines(flags, state);
       if (proxyLines) {
         for (const line of proxyLines) console.error(`[browse] ${line}`);
@@ -950,7 +965,8 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     // Same path: existing daemon is plain (no flags) but caller passes
     // --proxy/--headed. Refuse for the same reason — apply explicitly via
     // disconnect+reconnect.
-    if (desiredHash && !state.configHash && (flags?.proxyUrl || flags?.headed || flags?.explicitDirect)) {
+    if (desiredHash && !state.configHash && (flags?.proxyUrl || flags?.headed || flags?.explicitDirect || flags?.publicOnly)) {
+      refusePublicOnlyMismatch(state, flags);
       console.error(`[browse] existing daemon was started without --proxy/--headed${flags?.explicitDirect ? ' or BROWSE_PROXY_URL=direct' : ''}.`);
       console.error(`[browse] run 'browse disconnect' first to apply new flags.`);
       process.exit(1);
@@ -1007,7 +1023,10 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     const start = Date.now();
     while (Date.now() - start < MAX_START_WAIT) {
       const freshState = readState();
-      if (freshState && await isServerHealthy(freshState.port)) return freshState;
+      if (freshState && await isServerHealthy(freshState.port)) {
+        if (desiredHash) refusePublicOnlyMismatch(freshState, flags);
+        return freshState;
+      }
       await Bun.sleep(200);
     }
     throw new Error('Timed out waiting for another instance to start the server');
@@ -1017,6 +1036,7 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
     // Re-read state under lock in case another process just started the server
     const freshState = readState();
     if (freshState && await isServerHealthy(freshState.port)) {
+      if (desiredHash) refusePublicOnlyMismatch(freshState, flags);
       return freshState;
     }
 
@@ -1031,6 +1051,11 @@ async function ensureServer(flags?: GlobalFlags): Promise<ServerState> {
       console.error('[browse] Starting server in headed mode...');
     } else {
       console.error('[browse] Starting server...');
+    }
+    if (flags?.publicOnly) {
+      console.error(flags.trustedUpstream
+        ? `[browse] public-only: on, trusting the HTTP(S) proxy ${flags.redactedProxyUrl} to block private addresses for page traffic (BROWSE_PUBLIC_ONLY_UPSTREAM=trusted)`
+        : '[browse] public-only: on (loopback, private and other non-public addresses are refused)');
     }
     return await startServer(extraEnv);
   } finally {
@@ -1087,15 +1112,30 @@ export async function commandTimeoutReport(state: { pid: number; port: number } 
 }
 
 // ─── Command Dispatch ──────────────────────────────────────────
+/**
+ * #4812: a command never runs on a daemon in the other public-only mode,
+ * whichever path found that daemon (first read, a concurrent start, a
+ * restart or an auth retry). stop clears configHash and is exempt.
+ */
+function refusePublicOnlyMismatch(state: ServerState, flags: Partial<Pick<GlobalFlags, 'publicOnly'>> | null | undefined): void {
+  if (!!state.publicOnly === !!flags?.publicOnly) return;
+  console.error(`[browse] the running browse daemon was started ${state.publicOnly ? 'in' : 'without'} public-only mode, so it was not reused.`);
+  console.error(`[browse] fix: run 'browse disconnect', then run this command again.`);
+  process.exit(1);
+}
+
 export async function sendCommand(state: ServerState, command: string, args: string[], retries = 0): Promise<void> {
-  // Precedence: CLI --tab-id flag > BROWSE_TAB env var.
+  if (_globalFlags?.configHash && command !== 'stop') refusePublicOnlyMismatch(state, _globalFlags);
+  // Precedence: CLI --tab-id flag > BROWSE_TAB env var > --session > BROWSE_SESSION > agent harness.
   // make-pdf always passes --tab-id; human users typically rely on BROWSE_TAB
   // or the active tab.
   const extracted = extractTabId(args);
-  args = extracted.args;
+  const sessionFlag = extractSession(extracted.args);
   const envTab = process.env.BROWSE_TAB;
   const tabId = extracted.tabId ?? (envTab ? parseInt(envTab, 10) : undefined);
-  const body = JSON.stringify({ command, args, ...(tabId !== undefined && !isNaN(tabId) ? { tabId } : {}) });
+  const hasTab = tabId !== undefined && !isNaN(tabId);
+  const { session, auto } = chooseSession({ hasTab, flag: sessionFlag.session, env: process.env, parentPid: process.ppid, lookup: systemProcLookup() });
+  const body = JSON.stringify({ command, args: sessionFlag.args, ...(hasTab ? { tabId } : {}), ...(session ? { session, ...(auto ? { sessionAuto: true } : {}) } : {}) });
   const timeoutMs = command === 'cookie-import-browser' ? 90_000 : 30_000;
 
   try {
@@ -1321,7 +1361,7 @@ COMMAND REFERENCE:
   Navigate:    {"command": "goto", "args": ["URL"], "tabId": N}
   Snapshot:    {"command": "snapshot", "args": ["-i"], "tabId": N}
   Full text:   {"command": "text", "args": [], "tabId": N}
-  Screenshot:  {"command": "screenshot", "args": ["/tmp/s.png"], "tabId": N}
+  Screenshot:  {"command": "screenshot", "args": ["--base64"], "tabId": N}
   Click:       {"command": "click", "args": ["@e3"], "tabId": N}
   Fill form:   {"command": "fill", "args": ["@e5", "value"], "tabId": N}
   Go back:     {"command": "back", "args": [], "tabId": N}
@@ -1352,7 +1392,7 @@ function hasFlag(args: string[], flag: string): boolean {
 }
 
 export interface GlobalFlags {
-  /** Cleaned argv with --proxy/--headed stripped out. */
+  /** Cleaned argv with --proxy/--headed stripped out and a leading --session moved right after the command. */
   args: string[];
   /** Resolved proxy URL (with creds embedded) or null for direct. */
   proxyUrl: string | null;
@@ -1366,6 +1406,10 @@ export interface GlobalFlags {
   explicitDirect: boolean;
   /** Whether --headed was passed. */
   headed: boolean;
+  /** Public-only mode (#4812): --public-only or BROWSE_PUBLIC_ONLY. */
+  publicOnly: boolean;
+  /** BROWSE_PUBLIC_ONLY_UPSTREAM=trusted with public-only on. */
+  trustedUpstream: boolean;
   /** Hash of (proxy + headed + explicit direct) for daemon-mismatch check. */
   configHash: string;
   /** Redacted form of proxyUrl, safe for logs. */
@@ -1386,11 +1430,17 @@ export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv, pl
   const out: string[] = [];
   let proxyUrl: string | null = null;
   let headed = false;
+  let publicOnlyFlag = false;
   let forceRestart = false;
+  const leadingSession: string[] = [];
 
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i];
     if (arg === '--force-restart') { forceRestart = true; continue; }
+    if (arg === '--session' && out.length === 0 && rawArgs[i + 1] !== undefined) {
+      leadingSession.push(arg, rawArgs[++i]);
+      continue;
+    }
     if (arg === '--proxy') {
       const value = rawArgs[i + 1];
       if (!value) {
@@ -1408,14 +1458,26 @@ export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv, pl
       continue;
     }
     if (arg === '--headed') { headed = true; continue; }
+    if (arg === '--public-only') { publicOnlyFlag = true; continue; }
     out.push(arg);
   }
+  out.splice(1, 0, ...leadingSession);
 
   // Resolve --proxy, BROWSE_PROXY_URL or the standard proxy variables, with
   // creds embedded (server reads BROWSE_PROXY_URL from env, which passes to
   // the child without ps-aux exposure).
-  const proxy = resolveProxy(proxyUrl, env);
+  const publicOnly = publicOnlyFromEnv(env, publicOnlyFlag);
+  const proxy = resolveProxy(proxyUrl, env, publicOnly.on);
   const direct = !proxy.url && explicitDirect(env, platform);
+  if (publicOnly.on && headed) {
+    throw new PublicOnlyConfigError('drop --headed, or run without --public-only and BROWSE_PUBLIC_ONLY', '--public-only cannot be combined with --headed yet');
+  }
+  if (publicOnly.on && proxy.url && /^https?:/.test(proxy.url) && !publicOnly.trustedUpstream) {
+    throw new PublicOnlyConfigError(
+      `use a socks5:// proxy, unset ${proxy.source}, or set BROWSE_PUBLIC_ONLY_UPSTREAM=trusted if that proxy blocks private addresses itself`,
+      `public-only mode cannot guard page traffic through the HTTP(S) proxy from ${proxy.source}`,
+    );
+  }
 
   return {
     args: out,
@@ -1425,7 +1487,9 @@ export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv, pl
     proxyWarning: proxy.warning,
     explicitDirect: direct,
     headed,
-    configHash: computeConfigHash({ proxyUrl: proxy.url, headed, noProxyRules: proxy.noProxyRules, explicitDirect: direct }),
+    publicOnly: publicOnly.on,
+    trustedUpstream: publicOnly.trustedUpstream,
+    configHash: computeConfigHash({ proxyUrl: proxy.url, headed, noProxyRules: proxy.noProxyRules, explicitDirect: direct, publicOnly: publicOnly.on, trustedUpstream: publicOnly.trustedUpstream }),
     redactedProxyUrl: redactProxyUrl(proxy.url),
     forceRestart,
   };
@@ -1830,7 +1894,7 @@ async function main() {
     if (err instanceof ProxyConfigError) {
       console.error(`[browse] error: ${err.message}`);
       console.error(`[browse] hint: ${err.hint}`);
-      process.exit(1);
+      process.exit(err instanceof PublicOnlyConfigError ? 2 : 1);
     }
     throw err;
   }
@@ -1856,6 +1920,10 @@ Inspection:     js <expr> | eval <file> | css <sel> <prop> | attrs <sel>
                 is <prop> <sel> (visible|hidden|enabled|disabled|checked|editable|focused)
 Visual:         screenshot [--viewport] [--clip x,y,w,h] [@ref|sel] [path]
                 pdf [path] | responsive [prefix]
+Touch:          device ["<phone>" [--landscape] | off | --list]  (this tab only)
+                tap <@ref|sel|x y> [--hold <ms>] | pinch <@ref|sel|x y> <scale>
+                swipe <@ref|sel|x y> <up|down|left|right> [--distance <px>] [--ms <n>]
+                touch [down|move <finger 0-9> <x> <y> | up <finger> | cancel]
 Snapshot:       snapshot [-i] [-c] [-d N] [-s sel] [-D] [-a] [-o path] [-C]
                 -D/--diff: diff against previous snapshot
                 -a/--annotate: annotated screenshot with ref labels
@@ -1863,6 +1931,9 @@ Snapshot:       snapshot [-i] [-c] [-d N] [-s sel] [-D] [-a] [-o path] [-C]
 Compare:        diff <url1> <url2>
 Multi-step:     chain (reads JSON from stdin)
 Tabs:           tabs | tab <id> | newtab [url] | closetab [id]
+                --session <name> | BROWSE_SESSION=<name>: this caller's own tab
+                (agents get one per agent process, not on Windows;
+                BROWSE_SESSION= turns it off)
 Server:         status | cookie <n>=<v> | header <n>:<v>
                 useragent <str> | stop | restart
                 profiles [list] | profiles prune [--days N]  (per-project headed profiles)
@@ -1889,6 +1960,11 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
   // connect must be handled BEFORE ensureServer() because it needs
   // to restart the server in headed mode with the Chrome extension.
   if (command === 'connect') {
+    if (globalFlags.publicOnly) {
+      console.error('[browse] error: public-only mode cannot drive the headed browser (connect) yet');
+      console.error('[browse] hint: run connect without --public-only and BROWSE_PUBLIC_ONLY, or use headless browse commands');
+      process.exit(2);
+    }
     // Check if already in headed mode and healthy
     const existingState = readState();
     if (existingState && existingState.mode === 'headed' && isProcessAlive(existingState.pid)) {
@@ -2199,7 +2275,7 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
   // alive, so a piped flow exited 0 with nothing sent to the daemon (#3039).
   // No flow (a terminal, empty input, an unreadable stdin) is a usage error
   // before ensureServer(): it never boots a daemon.
-  if (command === 'chain' && commandArgs.length === 0) {
+  if (command === 'chain' && extractSession(commandArgs).args.length === 0) {
     const flow = readChainFlow(Boolean(process.stdin.isTTY), () => fs.readFileSync(0, 'utf8'));
     if (!flow.ok) {
       console.error(flow.error);
@@ -2233,7 +2309,9 @@ Refs:           After 'snapshot', use @e1, @e2... as selectors:
   if (command === 'pair-agent') {
     // Ensure headed mode — the user should see the browser window
     // when sharing it with another agent. Feels safer, more impressive.
-    if (state.mode !== 'headed' && !hasFlag(commandArgs, '--headless')) {
+    if (globalFlags.publicOnly) {
+      console.log('[browse] public-only: pairing keeps the headless guarded browser (headed mode is not available in public-only mode yet).');
+    } else if (state.mode !== 'headed' && !hasFlag(commandArgs, '--headless')) {
       if (pairAgentPreexistingDaemonAlive && !globalFlags.forceRestart) {
         // #2219 IRON RULE: only an explicit --force-restart may kill a live
         // daemon. The headed switch is nice-to-have; the user's open tabs,

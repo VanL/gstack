@@ -91,7 +91,7 @@ describe('gstack-lease', () => {
     const r = spawnSync('bash', ['-n', LEASE], { encoding: 'utf8', timeout: 30_000 });
     expect(r.status, r.stderr).toBe(0);
     const help = spawnSync('bash', [LEASE, '--help'], { encoding: 'utf8', timeout: 30_000 });
-    expect(help.stdout).toContain('print `<pid> <age>m alive|dead|stale` for every lease');
+    expect(help.stdout).toContain('print `<pid> <age>m alive|idle|dead|stale` for every lease');
   });
 
   test('touch writes <git dir>/gstack-leases/<pid> for --pid and prunes leases older than 120 minutes', () => {
@@ -281,14 +281,16 @@ describe('gstack-lease', () => {
     const { dir, leases } = checkout();
     const [first, second] = [sleeper(), sleeper()];
     // The first touch holds the lock across its prune (find runs under the lock) until the test releases it.
+    // Its owner write also waits a moment after the O_EXCL create, so the owner file is briefly empty.
     const release = path.join(dir, 'release');
-    const slow = bashEnv(dir, `find() { case "$*" in *'+120'*) until [ -e "${release}" ]; do sleep 0.05; done ;; esac; command find "$@"; }\n`);
+    const slow = bashEnv(dir, `find() { case "$*" in *'+120'*) until [ -e "${release}" ]; do sleep 0.05; done ;; esac; command find "$@"; }\nprintf() { [ -n "\${_gl_dir:-}" ] && sleep 0.3; builtin printf "$@"; }\n`);
     const holder = spawn('bash', [LEASE, 'touch', '--root', dir, '--pid', String(first)], { env: { ...baseEnv, BASH_ENV: slow }, stdio: 'ignore' });
     children.push(holder);
     const exited = new Promise<number | null>((resolve) => holder.on('exit', resolve));
     const owner = path.join(leases, '.lock', 'owner');
-    for (let i = 0; i < 500 && !fs.existsSync(owner); i++) await Bun.sleep(20);
-    expect(fs.readFileSync(owner, 'utf8')).toMatch(new RegExp(`^${holder.pid} `));
+    const ownerLine = () => { try { return fs.readFileSync(owner, 'utf8'); } catch { return ''; } };
+    for (let i = 0; i < 500 && !ownerLine().endsWith('\n'); i++) await Bun.sleep(20);
+    expect(ownerLine()).toMatch(new RegExp(`^${holder.pid} `));
     const blocked = run(['touch', '--root', dir, '--pid', String(second)], { GSTACK_LEASE_LOCK_TRIES: '3' });
     fs.writeFileSync(release, '');
     expect(blocked.status, blocked.stdout + blocked.stderr).toBe(3);
@@ -552,7 +554,8 @@ describe('gstack-lease', () => {
   test('a lock whose owner cannot be published is removed, not left ownerless, and touch fails at once', () => {
     const { dir, leases } = checkout();
     const holder = sleeper();
-    const shim = bashEnv(dir, 'mv() { case "$*" in *".lock.claim."*) return 1 ;; esac; command mv "$@"; }\n');
+    // The owner file is created inside the new lock directory; a directory that refuses writes stands in for any failed publish.
+    const shim = bashEnv(dir, 'mkdir() { command mkdir "$@" || return; case "$*" in *"/.lock") command chmod a-w "${@: -1}" ;; esac; }\n');
     const r = run(['touch', '--root', dir, '--pid', String(holder)], { BASH_ENV: shim });
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stderr).toContain('cannot take the lease directory lock');
@@ -654,6 +657,31 @@ describe('gstack-lease', () => {
     expect(mixed.stdout.trim().split('\n')).toEqual([expect.stringMatching(new RegExp(`^${foreign} \\d+m sleep$`))]);
   });
 
+  // GST-396: on Capy every session runs under one capy-server, so its lease is in every caller's ancestry.
+  test('live --count-shared-harness keeps a capy-server ancestor\'s lease while it is under 120 minutes old; without the flag that ancestor is still dropped', () => {
+    const { dir, leases } = checkout();
+    const harness = path.join(dir, 'harness', 'capy-server');
+    fs.mkdirSync(path.dirname(harness), { recursive: true });
+    fs.copyFileSync(fs.realpathSync(spawnSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8', timeout: 30_000 }).stdout.trim()), harness);
+    fs.chmodSync(harness, 0o755);
+    const script = [
+      '"$LEASE" touch --root "$ROOT" --pid $$ || exit 9',
+      '[ "$AGE" -gt 0 ] && "$BUN" -e "const t = Date.now() / 1000 - Number(process.argv[2]) * 60; require(\'fs\').utimesSync(process.argv[1], t, t)" "$ROOT/.git/gstack-leases/$$" "$AGE"',
+      'echo "plain=$(bash -c \'"$LEASE" live --root "$ROOT" --exclude-ancestry-of $$\')"',
+      'echo "shared=$(bash -c \'"$LEASE" live --root "$ROOT" --exclude-ancestry-of $$ --count-shared-harness\')"',
+      'echo "pid=$$"',
+    ].join('\n');
+    const go = (age: number) => spawnSync(harness, ['-c', script], { encoding: 'utf8', env: { ...baseEnv, LEASE, ROOT: dir, AGE: String(age), BUN: process.execPath }, timeout: 30_000 }).stdout;
+    const fresh = go(0);
+    const pid = fresh.match(/^pid=(\d+)$/m)![1];
+    expect(fresh).toMatch(/^plain=$/m);
+    expect(fresh).toMatch(new RegExp(`^shared=${pid} 0m capy-server$`, 'm'));
+    fs.rmSync(leases, { recursive: true, force: true });
+    const aged = go(121);
+    expect(aged).toMatch(/^plain=$/m);
+    expect(aged).toMatch(/^shared=$/m);
+  });
+
   test('touch without --pid uses the same harness pid gstack-skill-start derives (this process past the tool-call shell)', () => {
     const { dir, leases } = checkout();
     const r = spawnSync('bash', ['-c', `"$LEASE" touch --root "$ROOT"; true`], {
@@ -691,6 +719,90 @@ describe('gstack-lease', () => {
     }
   });
 
+  // GST-1205: gstack-skill-end releases the run gstack-skill-start opened, so a finished run stops holding the lease.
+  test('gstack-skill-start opens a run on the lease and gstack-skill-end with its SESSION_ID releases it; another holder still counts', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-lease-home-'));
+    const state = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-lease-state-'));
+    dirs.push(home, state);
+    fs.writeFileSync(path.join(state, 'config.yaml'), 'update_check: false\n');
+    const leaseDir = path.join(state, 'leases');
+    const env = { PATH: process.env.PATH!, HOME: home, GSTACK_HOME: state, GSTACK_LEASE_DIR: leaseDir };
+    const holder = sleeper();
+    const start = spawnSync(START, ['--skill', 'ship', '--parent-pid', String(holder)], { encoding: 'utf8', cwd: home, env, timeout: 30_000 });
+    expect(start.status, start.stdout + start.stderr).toBe(0);
+    const sid = start.stdout.match(/^SESSION_ID: (\S+)$/m)?.[1] ?? '';
+    expect(sid.startsWith(`${holder}-`), sid).toBe(true);
+    expect(run(['live'], env).status).toBe(0);
+    const end = spawnSync(path.join(REPO, 'bin/gstack-skill-end'), ['--skill', 'ship', '--outcome', 'success', '--session-id', sid, '--tel-start', '0'], { encoding: 'utf8', cwd: home, env, timeout: 30_000 });
+    expect(end.status, end.stdout + end.stderr).toBe(0);
+    const after = run(['live'], env);
+    expect(after.status, after.stdout + after.stderr).toBe(1);
+    expect(run(['list'], env).stdout).toMatch(new RegExp(`^${holder} \\d+m idle$`, 'm'));
+    const other = sleeper();
+    expect(run(['touch', '--pid', String(other)], env).status).toBe(0);
+    expect(run(['live'], env).stdout).toMatch(new RegExp(`^${other} \\d+m sleep$`, 'm'));
+  });
+
+  test('GST-1205 review: a hold without --run survives a sibling run\'s release in either order; an unrecorded release changes nothing; an orphaned run ages out by itself', () => {
+    const { dir, leases } = checkout();
+    const live = (pid: number) => run(['live', '--root', dir]).stdout.includes(`${pid} `);
+    for (const order of [['hold', 'run'], ['run', 'hold']]) {
+      const p = sleeper();
+      for (const step of order) expect(run(['touch', '--root', dir, '--pid', String(p), ...(step === 'run' ? ['--run', `${p}-1-a`] : [])]).status).toBe(0);
+      expect(run(['release', '--root', dir, '--pid', String(p), '--run', `${p}-1-a`]).status).toBe(0);
+      expect(live(p), order.join('>')).toBe(true);
+    }
+    const legacy = sleeper();
+    expect(run(['touch', '--root', dir, '--pid', String(legacy)]).status).toBe(0);
+    expect(run(['release', '--root', dir, '--pid', String(legacy), '--run', `${legacy}-9-z`]).status).toBe(0);
+    expect(live(legacy)).toBe(true);
+    expect(run(['release', '--root', dir, '--pid', String(legacy)]).status).toBe(2);
+    expect(run(['release', '--root', dir, '--pid', 'x', '--run', 'y']).status).toBe(2);
+    const shared = sleeper();
+    expect(run(['touch', '--root', dir, '--pid', String(shared), '--run', `${shared}-1-old`]).status).toBe(0);
+    const file = path.join(leases, String(shared));
+    const old = Math.floor(Date.now() / 1000) - 121 * 60;
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^run (\S+) \d+$/m, `run $1 ${old}`));
+    expect(live(shared)).toBe(false);
+    expect(run(['touch', '--root', dir, '--pid', String(shared), '--run', `${shared}-2-new`]).status).toBe(0);
+    expect(live(shared)).toBe(true);
+    expect(run(['release', '--root', dir, '--pid', String(shared), '--run', `${shared}-2-new`]).status).toBe(0);
+    expect(live(shared)).toBe(false);
+    expect(fs.readFileSync(file, 'utf8')).not.toContain('-1-old');
+  });
+
+  // GST-1204: gstack-ship-preflight asks whether one /ship run is still open; open answers with the same released, aged-out, dead and stale rules live uses.
+  test('open --run [--pid | --from]: 0 while that run is open on a live holder; 1 once released, aged out, dead, reused or never recorded; usage is 2', () => {
+    const { dir, leases } = checkout();
+    const open = (pid: number | string, id: string) => run(['open', '--root', dir, '--pid', String(pid), '--run', id]).status;
+    const p = sleeper();
+    expect(run(['touch', '--root', dir, '--pid', String(p), '--run', `${p}-1-a`]).status).toBe(0);
+    expect(run(['touch', '--root', dir, '--pid', String(p), '--run', `${p}-2-b`]).status).toBe(0);
+    expect(open(p, `${p}-1-a`)).toBe(0);
+    expect(run(['open', '--root', dir, '--run', `${p}-1-a`]).status).toBe(0);
+    expect(run(['open', '--root', dir, '--run', `${p}-1-a`, '--from', String(process.pid)]).status).toBe(1);
+    expect(run(['touch', '--root', dir, '--pid', String(process.pid), '--run', 'own-1']).status).toBe(0);
+    expect(run(['open', '--root', dir, '--run', 'own-1', '--from', String(process.pid)]).status).toBe(0);
+    expect(open(p, `${p}-9-z`)).toBe(1);
+    expect(run(['release', '--root', dir, '--pid', String(p), '--run', `${p}-1-a`]).status).toBe(0);
+    expect(open(p, `${p}-1-a`)).toBe(1);
+    expect(open(p, `${p}-2-b`)).toBe(0);
+    const file = path.join(leases, String(p));
+    const body = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, body.replace(/^run (\S+) \d+$/m, `run $1 ${Math.floor(Date.now() / 1000) - 121 * 60}`));
+    expect(open(p, `${p}-2-b`)).toBe(1);
+    fs.writeFileSync(file, body.replace(/^.*$/m, otherStart(body.split('\n')[0]!)));
+    expect(open(p, `${p}-2-b`)).toBe(1);
+    const dead = deadPid();
+    fs.writeFileSync(path.join(leases, String(dead)), `linux 00000000-0000-0000-0000-000000000000 1\nrun ${dead}-1-a ${Math.floor(Date.now() / 1000)}\n`);
+    expect(open(dead, `${dead}-1-a`)).toBe(1);
+    expect(run(['open', '--root', dir, '--run', `${dead}-1-a`]).status).toBe(1);
+    expect(open(424243, '424243-1-a')).toBe(1);
+    expect(open('x', 'y')).toBe(2);
+    expect(run(['open', '--root', dir, '--pid', String(p)]).status).toBe(2);
+    expect(run(['open', '--root', dir]).status).toBe(2);
+  });
+
   test('gstack-skill-start reports a lease the held lock kept from being written, and still starts', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-lease-home-'));
     const state = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-lease-state-'));
@@ -705,5 +817,32 @@ describe('gstack-lease', () => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stderr).toContain('this session holds no workflow lease');
     expect(fs.existsSync(path.join(leaseDir, '424244'))).toBe(false);
+  });
+
+  test.skipIf(process.platform === 'win32')('rejects invalid empty .git dir, prunes stale dotfiles, and avoids globbing in fresh()', () => {
+    const { dir: fake } = checkout();
+    fs.rmSync(path.join(fake, '.git'), { recursive: true, force: true });
+    fs.mkdirSync(path.join(fake, '.git')); // empty dir without HEAD
+    const bad = run(['touch', '--root', fake, '--pid', String(process.pid), '--run', 'r-bad']);
+    expect(bad.status).toBe(2);
+
+    const { dir, leases: leaseDir } = checkout();
+    fs.mkdirSync(leaseDir, { recursive: true });
+    const staleDot = path.join(leaseDir, '.99999.12345');
+    fs.writeFileSync(staleDot, 'abandoned');
+    const oldSec = Math.floor(Date.now() / 1000) - 9000;
+    fs.utimesSync(staleDot, oldSec, oldSec);
+
+    const p = sleeper();
+    expect(run(['touch', '--root', dir, '--pid', String(p), '--run', 'r-1']).status).toBe(0);
+    expect(fs.existsSync(staleDot)).toBe(false);
+
+    // Append a line with glob metacharacter '*' to lease file and ensure touch preserves cleanly without globbing
+    const lf = path.join(leaseDir, String(p));
+    fs.appendFileSync(lf, `run * ${Math.floor(Date.now() / 1000)}\n`);
+    expect(run(['touch', '--root', dir, '--pid', String(p), '--run', 'r-2']).status).toBe(0);
+    const body = fs.readFileSync(lf, 'utf-8');
+    expect(body).toContain('run * ');
+    expect(body).toContain('run r-2 ');
   });
 });

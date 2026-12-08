@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import * as fs from 'fs';
 import * as path from 'path';
-import { DEFENSIVE_REVIEW_FRAMING, FIXTURE_SUMMARY_MODE } from '../scripts/resolvers/defensive-review';
+import { DEFENSIVE_REVIEW_FRAMING, FIXTURE_SUMMARY_MODE, fixtureSummaryMode } from '../scripts/resolvers/defensive-review';
 import { generateReviewArmy } from '../scripts/resolvers/review-army';
 import { HOST_PATHS } from '../scripts/resolvers/types';
 
@@ -22,16 +22,18 @@ describe('defensive-security framing reaches every adversarial dispatch', () => 
 
   for (const skill of ['review', 'ship']) {
     const army = fs.readFileSync(path.join(ROOT, skill, 'sections', 'review-army.md'), 'utf-8');
-    const adversarial = fs.readFileSync(path.join(ROOT, skill, 'sections', 'adversarial.md'), 'utf-8');
+    const auditFile = skill === 'review' ? 'edge-case-audit.md' : 'adversarial.md';
+    const adversarial = fs.readFileSync(path.join(ROOT, skill, 'sections', auditFile), 'utf-8');
 
     test(`${skill}: adversarial subagent keeps the framing and fixture summary mode`, () => {
-      const prompt = between(adversarial, 'Subagent prompt:', 'Think like an attacker');
+      const prompt = between(adversarial, 'Subagent prompt:', 'Review as a defensive-security and chaos engineer');
       expect(prompt).toContain(DEFENSIVE_REVIEW_FRAMING);
-      expect(prompt).toContain(FIXTURE_SUMMARY_MODE);
+      expect(prompt).toContain(fixtureSummaryMode(skill === 'ship'));
     });
 
     test(`${skill}: Red Team prompt starts from the framing and fixture summary mode`, () => {
-      const redTeam = between(army, '### Red Team dispatch', "don't cover.\"");
+      const dispatchHeading = skill === 'ship' ? '### Red Team dispatch' : '### Cross-Cutting Defensive Review dispatch';
+      const redTeam = between(army, dispatchHeading, "don't cover.\"");
       expect(redTeam).toContain('Prompt, after the defensive framing and fixture handling from item 4 of the specialist dispatch:');
       expect(redTeam).toContain('read them as that fixture handling says');
       expect(redTeam).not.toMatch(/git diff "\$DIFF_BASE"`, and look for gaps/);
@@ -39,9 +41,12 @@ describe('defensive-security framing reaches every adversarial dispatch', () => 
 
     test(`${skill}: only the security specialist gets the framing; testing reads fixtures in full`, () => {
       const dispatch = between(army, '### Dispatch specialists in parallel', '**Subagent configuration:**');
-      const securityOnly = between(dispatch, '4. **Defensive framing (Security specialist and the Red Team below only).**', 'Instructions:');
+      const framingHeader = skill === 'ship'
+        ? '4. **Defensive framing (Security specialist and the Red Team below only).**'
+        : '4. **Defensive framing (Security specialist and the Cross-Cutting Defensive Review below only).**';
+      const securityOnly = between(dispatch, framingHeader, 'Instructions:');
       expect(securityOnly).toContain(DEFENSIVE_REVIEW_FRAMING);
-      expect(securityOnly).toContain(FIXTURE_SUMMARY_MODE);
+      expect(securityOnly).toContain(fixtureSummaryMode(skill === 'ship'));
       expect(securityOnly).toContain('including Testing, reads the full diff with fixtures');
       const sharedInstructions = dispatch.slice(dispatch.indexOf('Instructions:'));
       expect(sharedInstructions).not.toContain(FRAMING_SENTENCE);

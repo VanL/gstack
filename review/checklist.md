@@ -4,6 +4,15 @@
 
 Review the merge-base diff from the caller, including its selected uncommitted and new source. Use the caller's detected base, not a hardcoded branch. Cite `file:line` and suggest fixes. Only flag real problems.
 
+**PR type (decide first, from the changed paths; write it as the first line of your review, `PR type: <type>`):**
+- **docs-only:** every path is Markdown or plain text under `docs/` or a README/CHANGELOG, and none is a prompt, template or skill file.
+- **CI/infra:** `.github/**`, other CI config (`.gitlab-ci.yml`, `.circleci/**`, `Jenkinsfile`, Buildkite), `Dockerfile*`, compose files, Terraform, Kubernetes or Helm manifests.
+- **scripts/tooling:** shell, batch and PowerShell files (`*.sh`, `*.bash`, `*.bat`, `*.cmd`, `*.ps1`), `Makefile`, lint and format config.
+- **application:** everything else. Code in other languages under `bin/`, `scripts/` or `tools/` (an extensionless file there included), package manifests and lockfiles, prompt templates (`*.tmpl`) and skill Markdown are application, as is any path you cannot place. When in doubt, application.
+- **mixed:** paths of more than one type above.
+
+On application and mixed diffs, run every category below exactly as written; nothing is skipped. On a CI/infra, scripts/tooling or docs-only diff, always run Gate Integrity, Shell Injection, Completeness Gaps, Distribution & CI/CD Pipeline and Repo Conventions & Platform Fit, and report every other category whose subject is absent from the diff once, in one line: `Not applicable (PR type: <type>): <categories>`. A not-applicable category never counts as passed.
+
 **Two-pass review:**
 - **Pass 1 (CRITICAL):** Run SQL & Data Safety, Race Conditions, LLM Output Trust Boundary, Shell Injection, Enum Completeness, and Gate Integrity first. Highest severity.
 - **Pass 2 (INFORMATIONAL):** Run remaining categories below. Lower severity but still actioned.
@@ -40,7 +49,7 @@ Be terse. For each issue: one line describing the problem, one line with the fix
 #### SQL & Data Safety
 - String interpolation in SQL (even if values are `.to_i`/`.to_f` — use parameterized queries (Rails: sanitize_sql_array/Arel; Node: prepared statements; Python: parameterized queries))
 - TOCTOU races: check-then-set patterns that should be atomic `WHERE` + `update_all`
-- Bypassing model validations for direct DB writes (Rails: update_column; Django: QuerySet.update(); Prisma: raw queries)
+- Skipping model validations via direct DB writes (Rails: update_column; Django: QuerySet.update(); Prisma: raw queries)
 - N+1 queries: Missing eager loading (Rails: .includes(); SQLAlchemy: joinedload(); Prisma: include) for associations used in loops/views
 
 #### Race Conditions & Concurrency
@@ -71,7 +80,7 @@ To do this: use Grep to find all references to the sibling values (e.g., grep fo
 #### Gate Integrity
 A gate is anything that would have made this change fail: a test, an assertion, a threshold, a timeout, a lint rule, a type check, a CI job, a snapshot. The caller's Diff scans step ran `gstack-gate-diff` and printed its `GATE_SUMMARY:` line plus a read-level listing (`[<id>] <tag> <path> @<hunk>`). The tag definitions below are complete for review; gstack's `review/gate-integrity.md` documents each pattern's pathology and countermeasure. Work the three levels in order and never collapse them:
 - **Listed** (inventory): every hunk in a test, CI, runner/lint-config, snapshot or golden path. Counted, never a finding on its own. Added tests, renamed tests and snapshots updated alongside their source stay inventory.
-- **Read**: every listed hunk that carries a tag (RH-1 test removed or disabled, RH-3 snapshot changed without its owning test, RH-4 placeholder committed, RH-12 environment sniffing, RH-13 suppression pragma, RH-14 gate bypass, RH-15 gate value relaxed, RH-16 exception swallowed) or that removes lines. Read each one in the diff and ask the one question: **does this relaxation silence the failure it was added for, or is it justified by a measurement or decision visible in this diff?**
+- **Read**: every listed hunk that carries a tag (RH-1 test removed or disabled, RH-3 snapshot changed without its owning test, RH-4 placeholder committed, RH-12 environment sniffing, RH-13 suppression pragma, RH-14 gate skipped, RH-15 gate value relaxed, RH-16 exception swallowed) or that removes lines. Read each one in the diff and ask the one question: **does this relaxation silence the failure it was added for, or is it justified by a measurement or decision visible in this diff?**
 - **Finding**: a read hunk that fails the question. A hunk with no gate semantics, or one justified by a visible measurement or decision, is not a finding. RH-2 (a mock, fixture or static read presented as the proof a claim needs) and RH-5 (a test that cannot fail: asserts its own setup, mirrors the implementation, or has no negative) are read from the diff without a tag.
 - **Confidence scores identification, not justification.** Score how sure you are that the hunk *is* a gate relaxation; a confirmed relaxation whose justification is unclear stays at 7+ so it reaches the human, never the low-confidence appendix.
 - **Gate findings are ASK, never AUTO-FIX.** Reverting the relaxation or accepting it is the human's decision; the caller's Fix-First step asks it with the four gate options and records the answer.
@@ -117,7 +126,7 @@ A gate is anything that would have made this change fail: a test, an assertion, 
 
 #### Timing-Dependent Tests
 - An added or changed test line that compares an elapsed wall-clock or CPU time with a bound (`expect(Date.now() - t0).toBeLessThan(400)`, `assert elapsed < 0.5`) or sleeps a fixed time and then asserts, with no `gstack-timing-ok: <reason>` comment on the line or the line above. `gstack-pregate` prints these as `TIMING_ASSERTION: <file>:<line> <pattern>`; suggest asserting on the outcome, an injected clock, a forced deadline or a poll with a deadline
-- A diff that raises an existing timing bound or adds a retry to make a flake pass: the bound is not the cause; route it to /investigate's flake recipe (timing flakes)
+- A diff that raises an existing timing bound or adds a retry to make a flake pass: the bound is not the cause; reproduce the timing race with a test that fails on it first, distinguish a test waiting on the wrong signal (replace the bound or retry with an injected clock, synchronization barrier, or deterministic poll deadline) from product code signaling completion before its work settles (fix the product bug and keep the failing-first regression test)
 
 #### Keyboard-Count Test Loops
 - A Playwright or other browser-driver test that reaches an element by a counted loop of key presses (`for (let i = 0; i < 7; i++) await page.keyboard.press('Tab')`, N× `ArrowDown`) and then asserts on whatever has focus: the count encodes today's DOM order, so a reorder fails or passes the test for the wrong reason (`test-keyboard-count-loop`). Locate the target by role, label or test id and assert focus or selection on it; a counted loop stays only when the count itself is the behavior under test, named in the test title.
@@ -137,11 +146,19 @@ A gate is anything that would have made this change fail: a test, an assertion, 
 - Cross-platform builds: verify CI matrix covers all target OS/arch combinations, or documents which are untested
 - Version tag format consistency: `v1.2.3` vs `1.2.3` — must match across VERSION file, git tags, and publish scripts
 - Publish step idempotency: re-running the publish workflow should not fail (e.g., `gh release delete` before `gh release create`)
+- Scripts CI or a build relies on: strict mode (`set -euo pipefail` or the repo's equivalent) so a failed command fails the job, quoted variables, and commands that work on the CI runners' OS
+- Pinned versions: third-party actions pinned to a release tag or commit SHA (never a branch such as `@main`), and tools installed at a pinned version
 
 **DO NOT flag:**
 - Web services with existing auto-deploy pipelines (Docker build + K8s deploy)
 - Internal tools not distributed outside the team
-- Test-only CI changes (adding test steps, not publish steps)
+- Test-only CI changes (adding test steps, not publish steps), except for the script and pinning checks above
+
+#### Repo Conventions & Platform Fit (runs on every PR type)
+A finding here must name its concrete consequence (a script the CI runners cannot run, a second tool doing the same job); a style preference alone is not a finding.
+- New files use the languages, tools and naming the repo already uses for the same job: a `.bat` script in a repo whose scripts are bash plus a Makefile is a finding.
+- Scripts run on the platforms the CI runners and docs target.
+- New tooling repeats no existing tool (a second task runner, linter or install script beside the one the repo has).
 
 ---
 
@@ -150,8 +167,8 @@ A gate is anything that would have made this change fail: a test, an assertion, 
 A finding is a defect class, not a line. Before rating any finding from either pass or a specialist:
 
 - **Siblings.** Grep the same pattern at every other ingress, command and call site (routes, CLI subcommands, workers, webhooks, cron, hooks); Read each match. Rate severity on the worst sibling and list the siblings under the finding as one decision.
-- **Forced-CRITICAL.** Data loss, a trust-boundary bypass (auth, tenancy, sandbox, signature, redaction or consent skipped) and uncapped spend (a paid call, retry or loop with no cap) are CRITICAL on sight. No lane, specialist, dedup step or saved decision downgrades them; a prior Skip does not apply.
-- **A new cache in front of a guarded or metered call.** Name every policy check a hit skips (auth, quota, consent, rate limit, freshness); a hit that skips one is a trust-boundary bypass.
+- **Forced-CRITICAL.** Data loss, a trust-boundary violation (auth, tenancy, sandbox, signature, redaction or consent skipped) and uncapped spend (a paid call, retry or loop with no cap) are CRITICAL on sight. No lane, specialist, dedup step or saved decision downgrades them; a prior Skip does not apply.
+- **A new cache in front of a guarded or metered call.** Name every policy check a hit skips (auth, quota, consent, rate limit, freshness); a hit that skips one is a trust-boundary violation.
 - **Imports moved from static to dynamic.** List the top-level side effects no longer loaded (registrations, schema setup, env validation, route tables) and who reads each registry; a reader that now sees an empty registry is the finding.
 - **A changed function with parity claims.** Find modules that claim parity with it (docstrings, parity tests, mirrored helpers, a bash twin of a TS module) and flag each one left unchanged.
 - **Pool queries inside a caller's transaction.** A query awaited on a pool connection inside a caller's transaction on a hot read path holds two connections and reads state the transaction cannot see; flag it.
@@ -170,15 +187,16 @@ CRITICAL (highest severity):      INFORMATIONAL (main agent):      SPECIALIST (p
 ├─ Enum & Value Completeness      ├─ Completeness Gaps             ├─ Data Migration specialist
 └─ Gate Integrity                 ├─ Time Window Safety            ├─ API Contract specialist
                                    ├─ Type Coercion at Boundaries   ├─ Simplification (advisory)
-                                   ├─ View/Frontend                 └─ Red Team (conditional)
-                                   └─ Distribution & CI/CD Pipeline
+                                   ├─ View/Frontend                 └─ Cross-Cutting Audit (conditional)
+                                   ├─ Distribution & CI/CD Pipeline
+                                   └─ Repo Conventions & Platform Fit
 
 All findings are actioned via Fix-First Review. Severity determines
 presentation order and classification of AUTO-FIX vs ASK — critical
 findings lean toward ASK (they're riskier), informational findings
 lean toward AUTO-FIX (they're more mechanical).
 
-Forced-CRITICAL (Sideways sweep): data loss, trust-boundary bypass, uncapped
+Forced-CRITICAL (Sideways sweep): data loss, trust-boundary violation, uncapped
 spend. Any category, any lane; never downgraded.
 ```
 

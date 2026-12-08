@@ -14,38 +14,43 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { ANSWERED_BY_RE, type GateItem } from './gate-list';
+import { agentWords, ANSWERED_BY_RE, type GateItem } from './gate-list';
 import { settledIds } from './autoplan-confirm';
-import type { ConsensusRecord } from './autoplan-reconcile';
-import { FILES, RunError, journal, now, readJournal, voiceRows, type RunState, type RunStop } from './autoplan-state';
+import { sameProblem, type ConsensusRecord } from './autoplan-reconcile';
+import { FILES, RunError, journal, now, readDecisions, readJournal, voiceRows, type CappedDelta, type RunState, type RunStop } from './autoplan-state';
 import { readLedger, release, setCap, summarize } from './spend-ledger';
 
 export const DEFAULT_MAX_ROUNDS = 2;
-/** Reserved per voice for a host-subagent attempt with no `--estimate-usd` in an unattended Capy run. */
+/** Reserved per voice for a host-subagent attempt with no `--estimate-usd` in an unattended run with a spend cap or on Capy. */
 export const DEFAULT_HOST_ESTIMATE_USD = 5;
 
+/** What the round helpers read: the history of reopens, the cap and the owner's grants. */
+export type RoundState = Pick<RunState, 'history' | 'max_rounds' | 'round_grants'>;
 /** Round r of a phase: 1 plus the times it was reopened. */
-export const roundOf = (state: RunState, phase: string): number => 1 + state.history.filter(h => h.event === 'reopened' && h.phase === phase).length;
+export const roundOf = (state: RoundState, phase: string): number => 1 + state.history.filter(h => h.event === 'reopened' && h.phase === phase).length;
 /** The phase's round cap: max_rounds plus the owner's grants; null when the run is uncapped. */
-export function roundCap(state: RunState, phase: string): number | null {
+export function roundCap(state: RoundState, phase: string): number | null {
   return state.max_rounds == null ? null : state.max_rounds + (state.round_grants?.[phase] ?? 0);
 }
 /** Reopening would pass the cap: the phase has used its last round. */
-export const atCap = (state: RunState, phase: string): boolean => { const cap = roundCap(state, phase); return cap !== null && roundOf(state, phase) >= cap; };
+export const atCap = (state: RoundState, phase: string): boolean => { const cap = roundCap(state, phase); return cap !== null && roundOf(state, phase) >= cap; };
 /** The phase is about to open past its cap (a rerun-all reply reopened it). */
 export const overCap = (state: RunState, phase: string): boolean => { const cap = roundCap(state, phase); return cap !== null && roundOf(state, phase) > cap; };
 
-/** Open High or Critical findings of a closed phase: the deferred counts, else bound rows not settled or answered, an outside row paired with a native one counted once. */
+/** Open High or Critical findings of a closed phase: the deferred counts, else bound rows not settled or answered, an outside row naming the same problem (`sameProblem`) as a High or Critical native one counted once. */
 function openHigh(state: RunState, phase: string): number {
   const ps = state.phases[phase];
   if (ps?.deferred) return (ps.deferred.counts.High ?? 0) + (ps.deferred.counts.Critical ?? 0);
   const file = path.join(state.out, `${phase}-consensus.json`);
   let rows: ConsensusRecord['rows'] = [];
   try { rows = fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, 'utf8')) as ConsensusRecord).rows : []; } catch {}
-  const paired = new Set(rows.filter(r => r.native_id).map(r => r.outside_id));
+  const high = (s: string | undefined) => s === 'High' || s === 'Critical';
+  const native = voiceRows(state, phase, 'native');
+  const nativeHigh = new Set(native.filter(r => high(r.severity)).map(r => r.id));
+  const paired = new Set(rows.filter(r => r.native_id && sameProblem(r) && nativeHigh.has(r.native_id)).map(r => r.outside_id));
   const answered = settledIds(state);
-  return [...voiceRows(state, phase, 'native'), ...voiceRows(state, phase, 'outside')]
-    .filter(r => !paired.has(r.id) && !(r as { settled_by?: string }).settled_by && !answered.has(r.id) && (r.severity === 'High' || r.severity === 'Critical')).length;
+  return [...native, ...voiceRows(state, phase, 'outside')]
+    .filter(r => !paired.has(r.id) && !(r as { settled_by?: string }).settled_by && !answered.has(r.id) && high(r.severity)).length;
 }
 
 /** At the round cap with High or Critical findings still open, more rounds buy nothing: the owner decides. */
@@ -59,11 +64,16 @@ export function roundsLine(state: RunState): string {
   return `ROUNDS: ${state.phase_order.map(cell).join(' ')} max_rounds=${state.max_rounds ?? 'none'} host_spend=unknown`;
 }
 
-/** The estimate one new attempt reserves: the flag, else the Capy unattended default, else 0 (host spend unknown, not admitted). */
+/**
+ * The estimate one new attempt reserves: the flag, else the run's persisted `--estimate-usd`, else the default whenever
+ * the run has a spend cap (any session kind) or an unattended run is on Capy, else 0 (host spend unknown, not admitted).
+ * `run` prices its api attempts from the price table instead (NextOptions.price); an unpriced model falls back to this.
+ */
 export function attemptEstimate(state: RunState, flag: number | undefined, env: NodeJS.ProcessEnv): { usd: number; line?: string } {
-  if (flag !== undefined) return { usd: flag };
-  if (state.session_kind !== 'unattended' || env.GSTACK_CAPY !== '1') return { usd: 0 };
-  return { usd: DEFAULT_HOST_ESTIMATE_USD, line: `ESTIMATE: ${DEFAULT_HOST_ESTIMATE_USD.toFixed(2)} per voice reserved for each host-subagent attempt (Capy unattended default; --estimate-usd <n> sets it); actual host spend stays unknown` };
+  const set = flag ?? state.estimate_usd;
+  if (set !== undefined) return { usd: set };
+  if (state.spend_cap_usd === null && (state.session_kind !== 'unattended' || env.GSTACK_CAPY !== '1')) return { usd: 0 };
+  return { usd: DEFAULT_HOST_ESTIMATE_USD, line: `ESTIMATE: ${DEFAULT_HOST_ESTIMATE_USD.toFixed(2)} per voice reserved for each host-subagent attempt (default under a spend cap, or unattended on Capy; --estimate-usd <n> sets it for the rest of the run); actual host spend stays unknown` };
 }
 
 /** Stop the run: terminal `incomplete` with the structured budget_exhausted stop, journaled. Returns the STOP and RECOVER lines. */
@@ -143,10 +153,13 @@ export function changeBudget(state: RunState, o: BudgetChange): string[] {
   return lines;
 }
 
-/** Reservations with no dispatch journaled (a crash between reserve and journal) are proven never dispatched, so released. */
+/**
+ * Reservations with no dispatch journaled (a crash between reserve and journal) are proven never dispatched, so released.
+ * A shadow call journals `shadow_dispatched` before its send: it counts as dispatched and is never released here.
+ */
 export function releaseUndispatched(state: RunState): string[] {
   const file = path.join(state.out, FILES.spend);
-  const dispatched = new Set(readJournal(state.out).filter(r => r.event === 'dispatched').map(r => r.attempt));
+  const dispatched = new Set(readJournal(state.out).filter(r => r.event === 'dispatched' || r.event === 'shadow_dispatched').map(r => r.attempt));
   return readLedger(file).reserved.filter(r => !dispatched.has(r.attempt)).map(r => {
     release(file, r.attempt);
     journal(state.out, { event: 'released_undispatched', attempt: r.attempt, estimate_usd: r.estimate_usd });
@@ -169,19 +182,61 @@ export function applyCapChoices(state: RunState, choices: Array<{ item: GateItem
     const cap = item.cap;
     if (!cap) continue;
     const reopens = chosen === 'b';
-    for (const d of pendingDeltas(state)) if (d.phase === cap.phase && (cap.kind !== 'delta' || String(d.k) === cap.ref)) { d.status = reopens ? 'reopened' : 'accepted'; d.decided_at = now(); }
-    if (!reopens || granted.has(cap.phase)) continue;
-    granted.add(cap.phase);
-    (state.round_grants ??= {})[cap.phase] = (state.round_grants[cap.phase] ?? 0) + 1;
-    journal(state.out, { event: 'budget_changed', by: by ?? 'gate', round_grant: { phase: cap.phase, cap: roundCap(state, cap.phase) }, item: item.id });
-    reopen.add(cap.phase);
-    lines.push(`ROUND_GRANTED: ${cap.phase} cap=${roundCap(state, cap.phase)} (${item.id}b by ${by ?? 'gate'})`);
-    if (cap.phase === 'eng' || !state.phase_order.includes('eng') || granted.has('eng')) continue;
-    granted.add('eng');
-    state.round_grants.eng = (state.round_grants.eng ?? 0) + 1;
-    journal(state.out, { event: 'budget_changed', by: by ?? 'gate', round_grant: { phase: 'eng', cap: roundCap(state, 'eng') }, item: item.id, reason: `eng reruns after ${cap.phase}` });
-    reopen.add('eng');
-    lines.push(`ROUND_GRANTED: eng cap=${roundCap(state, 'eng')} (reruns after ${cap.phase}; ${item.id}b by ${by ?? 'gate'})`);
+    const matched = pendingDeltas(state).filter(d => (cap.kind === 'delta' ? String(d.k) === cap.ref && (cap.phases ?? [cap.phase]).includes(d.phase) : d.phase === cap.phase));
+    for (const d of matched) { d.status = reopens ? 'reopened' : 'accepted'; d.decided_at = now(); }
+    if (!reopens) continue;
+    const phases = cap.phases ? state.phase_order.filter(p => cap.phases!.includes(p)) : [cap.phase];
+    for (const phase of phases) {
+      if (granted.has(phase)) continue;
+      granted.add(phase);
+      (state.round_grants ??= {})[phase] = (state.round_grants[phase] ?? 0) + 1;
+      journal(state.out, { event: 'budget_changed', by: by ?? 'gate', round_grant: { phase, cap: roundCap(state, phase) }, item: item.id });
+      reopen.add(phase);
+      lines.push(`ROUND_GRANTED: ${phase} cap=${roundCap(state, phase)} (${item.id}b by ${by ?? 'gate'})`);
+      if (phase === 'eng' || !state.phase_order.includes('eng') || granted.has('eng')) continue;
+      granted.add('eng');
+      state.round_grants.eng = (state.round_grants.eng ?? 0) + 1;
+      journal(state.out, { event: 'budget_changed', by: by ?? 'gate', round_grant: { phase: 'eng', cap: roundCap(state, 'eng') }, item: item.id, reason: `eng reruns after ${phase}` });
+      reopen.add('eng');
+      lines.push(`ROUND_GRANTED: eng cap=${roundCap(state, 'eng')} (reruns after ${phase}; ${item.id}b by ${by ?? 'gate'})`);
+    }
   }
   return lines;
+}
+
+export const OWNER_RECS_AT_CAP = 'applied owner-approved recommendations at the round cap';
+
+/**
+ * The owner's words when every decision a revise incorporates is a recommendation the owner took in his own words (an
+ * approved row, chosen = recommended, no agent's own words, none taken under "do it" without being shown to him); undefined otherwise. At the round cap such a revise needs no
+ * gate: the owner already approved exactly these changes, so the unreviewed revision is recorded instead (GST-3753).
+ */
+export function ownerTookRecs(state: RunState, ids: string[]): string | undefined {
+  if (!ids.length) return undefined;
+  const rows = readDecisions(state.out);
+  const words: string[] = [];
+  for (const id of ids) {
+    const r = rows.find(d => d.id === id);
+    if (!r || r.status !== 'approved' || r.chosen !== r.recommended || agentWords(r) || (r as { carried_under?: string }).carried_under) return undefined;
+    const said = r.owner_reply ?? (r.answered_by === 'human' ? r.reply : undefined);
+    if (!said?.trim()) return undefined;
+    words.push(said.trim());
+  }
+  return [...new Set(words)].join(' / ');
+}
+
+/** Revisions accepted at the cap with no re-review, by revise number: the open notes `rule` closes. */
+export function unreviewedRevisions(state: RunState): Map<number, CappedDelta[]> {
+  const out = new Map<number, CappedDelta[]>();
+  for (const d of state.capped_deltas ?? []) if (d.basis === OWNER_RECS_AT_CAP) out.set(d.k, [...(out.get(d.k) ?? []), d]);
+  return out;
+}
+
+/** The one line naming an unreviewed revision and how it closes (or who closed it). */
+export function unreviewedLine(state: RunState, k: number): string {
+  const ds = unreviewedRevisions(state).get(k) ?? [];
+  const d = ds[0]!;
+  const head = `UNREVIEWED: revise v${k} (+${d.added} -${d.removed} lines) changed the plan after ${ds.map(x => x.phase).join(',')} used their last round, so no reviewer read it; accepted without a gate: ${OWNER_RECS_AT_CAP} (${(d.decisions ?? []).join(',')}, answered in the owner's words ${JSON.stringify(ownerTookRecs(state, d.decisions ?? []) ?? '')})`;
+  return d.ruling ? `${head}; closed by ${d.ruling.by}${d.ruling.owner_ref ? ` (relayed from ${d.ruling.owner_ref})` : ''}: ${d.ruling.reason}`
+    : `${head}; open note: gstack-autoplan rule --out ${state.out} --revision ${k} --by <ruler> --reason "<why>" closes it`;
 }

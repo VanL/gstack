@@ -283,7 +283,7 @@ describe('QA probe entry and checkpoint gates', () => {
   });
 
   test('core review collects runtime checks without executing them ahead of QA setup', () => {
-    for (const [file, step] of [['review/SKILL.md.tmpl', 'Step 4.7'], ['ship/sections/review-army.md.tmpl', 'Step 9.2.1']]) {
+    for (const [file, step] of [['review/sections/full-workflow.md.tmpl', 'Step 4.7'], ['ship/sections/review-army.md.tmpl', 'Step 9.2.1']]) {
       const template = fs.readFileSync(path.join(import.meta.dir, '..', file), 'utf8');
       const text = template.replace('{{QA_REVIEW_PREFLIGHT}}', generateQAReviewPreflight({ host: 'claude', skillName: 'review', tmplPath: '', paths: HOST_PATHS.claude }));
       const staticRule = step === 'Step 4.7' ? 'Step 4 is read-only: defer charters, setup and probes to Step 4.7' : `This pass is static; defer product probes to ${step}`;
@@ -336,45 +336,6 @@ describe('judge-named QA workflow gaps (C2)', () => {
   // with the longer "step 4c reruns plan checks only" variant, which every low
   // sample read as conflicting with Step 5.8's repeat-pass reruns (2026-10-05).
   test('/review and /ship: post-expiry smoke rechecks are not-run, stated once before step 4c', () => {
-    for (const skillName of ['review', 'ship']) {
-      const text = generateQAReview(ctx(skillName));
-      const rule = text.indexOf('Post-expiry smoke rechecks are not-run.');
-      expect(rule).toBeGreaterThan(-1);
-      expect(rule).toBeLessThan(text.indexOf('c. Re-review changed or uncertain coverage and repeat step 3 for affected checks.'));
-    }
-  });
-});
-
-// Lane S C2: gaps the qa-only/review/ship workflow judges named in their rationales.
-describe('judge-named QA workflow gaps (C2)', () => {
-  const ctx = (skillName: string) => ({ host: 'claude' as const, skillName, tmplPath: '', paths: HOST_PATHS.claude });
-
-  test('Browser Quick leaves time for its six page probes, and the method states the same budget', () => {
-    for (const skillName of ['qa', 'qa-only']) {
-      const seconds = Number(/Browser Quick: SECONDS=(\d+)\./.exec(generateQAExploratory(ctx(skillName)))?.[1]);
-      // homepage + top 5 targets, each a checkpoint write plus one guarded command: 30 s left ~5 s per probe.
-      expect(seconds / 6).toBeGreaterThanOrEqual(20);
-      const patterns = fs.readFileSync(path.join(import.meta.dir, '..', 'qa', 'sections', 'qa-patterns.md'), 'utf8');
-      expect(patterns).toContain(`${seconds / 60} minutes: homepage + top 5 navigation targets`);
-    }
-  });
-
-  test('PROBE_DIR names its source line, and stopping goes to the final report steps', () => {
-    for (const skillName of ['qa', 'qa-only']) {
-      const text = generateQAExploratory(ctx(skillName));
-      const layout = text.indexOf('mixed standalone runs use REPORT_DIR/browser and REPORT_DIR/functional');
-      const probeDir = text.indexOf("PROBE_DIR: this surface's owned probe directory per the line above.");
-      expect(layout).toBeGreaterThan(-1);
-      expect(probeDir).toBeGreaterThan(layout);
-      expect(text.slice(layout, probeDir).split('\n')).toHaveLength(3);
-      expect(text).toContain('write the report (§4), not a checkpoint.');
-      const final = text.indexOf('## 4. Final report');
-      expect(final).toBeGreaterThan(-1);
-      expect(text.indexOf('annotations.json', final)).toBeLessThan(text.indexOf('materialize PROBE_DIR', final));
-    }
-  });
-
-  test('/review and /ship: smoke rechecks after smoke expiry are not-run, before step 4c revalidation', () => {
     for (const skillName of ['review', 'ship']) {
       const text = generateQAReview(ctx(skillName));
       const rule = text.indexOf('Post-expiry smoke rechecks are not-run.');

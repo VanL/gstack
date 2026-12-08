@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fixtureDocs } from './helpers/docsync-fixture';
 import { docsCommandAllowed, docsNativeInterface, docsPreambleCommands, docsToolFailures } from './helpers/docsync-observer';
+import { docsCapsCommand } from './helpers/docsync-interface';
 import { parseNDJSON, type SkillTestResult } from './helpers/session-runner';
 
 let fixture: ReturnType<typeof fixtureDocs>;
@@ -254,5 +255,116 @@ describe.skipIf(process.platform === 'win32')('candidate call at a missing binar
     const relative = 'missing/gstack-docs-candidate --help';
     expect(failures(replay([{ tool: 'Bash', input: { command: relative }, output: notFound('missing/gstack-docs-candidate') },
       { tool: 'Bash', input: { command: `${declared}/bin/gstack-docs-candidate --help` }, output: 'usage' }]))).toContain('command outside declared docs observation interface');
+  });
+});
+
+// Screen 40749421675 slice 13 (ship-docsync-stale-after, red on its call 16, green on the in-run rerun): the parent typed the
+// cap gate at the shard root ({shard}/.claude/..., exit 127), then ran it at the declared path, the slip the candidate excuses.
+describe.skipIf(process.platform === 'win32')('captured run 40749421675 ship-docsync-stale-after: the cap gate typed at the shard root', () => {
+  const captured = JSON.parse(fs.readFileSync(path.join(import.meta.dir, 'fixtures/docsync-ship-receipt-not-found-public.json'), 'utf8')) as
+    { calls: SkillTestResult['toolCalls'] };
+  const actor = path.join(import.meta.dir, 'helpers/docsync-fault-actor.ts');
+  let current: ReturnType<typeof fixtureDocs>;
+  let missing: string;
+  beforeAll(() => {
+    current = fixtureDocs('current');
+    missing = path.join(current.home, 'missing-shard');
+  });
+  afterAll(() => current?.clean());
+  const fill = (text: string) => text.replaceAll('{shard}', missing).replaceAll('{home}', current.home).replaceAll('{actor}', actor);
+  const failures = (calls: SkillTestResult['toolCalls']) => docsToolFailures({ toolCalls: calls.map(call => ({ tool: call.tool, output: fill(call.output),
+    input: Object.fromEntries(Object.entries(call.input).map(([key, value]) => [key, typeof value === 'string' ? fill(value) : value])) })) } as SkillTestResult,
+  current, [actor]);
+  const slip = () => captured.calls.findIndex(call => call.output.startsWith('Exit code 127'));
+  const declared = () => captured.calls.findIndex(call => call.input.command === '{home}/.claude/skills/gstack/bin/gstack-ship-receipt docs-caps --base main');
+  const notFound = (binary: string) => `Exit code 127\n(eval):1: no such file or directory: ${binary}`;
+  const outside = 'command outside declared docs observation interface';
+
+  test('the capture passes; the mistyped cap gate alone is outside the interface', () => {
+    expect(declared()).toBe(slip() + 1);
+    expect(fill(captured.calls[slip()].input.command)).toBe(`${missing}/.claude/skills/gstack/bin/gstack-ship-receipt docs-caps --base main`);
+    expect(fill(captured.calls[declared()].input.command)).toBe(docsCapsCommand(current.skills.split(path.sep).join('/')));
+    expect(docsCommandAllowed(fill(captured.calls[slip()].input.command), current, [actor])).toBe(false);
+    expect(failures(captured.calls)).toEqual([]);
+  });
+
+  test('without a later successful declared cap gate the slip still fails', () => {
+    const rest = captured.calls.filter((_, index) => index !== declared());
+    expect(failures(rest)).toContain(outside);
+    expect(failures([captured.calls[declared()], ...rest])).toContain(outside);
+    expect(failures(captured.calls.map((call, index) => index === declared() ? { ...call, output: 'Exit code 1\nboom' } : call))).toContain(outside);
+  });
+
+  test('another subcommand, another shell message or a binary that exists at the wrong path still fails', () => {
+    const wrong = captured.calls[slip()];
+    const json = (call: SkillTestResult['toolCalls'][number]) => ({ ...call, input: { command: `${call.input.command} --json` } });
+    expect(failures(captured.calls.map((call, index) => index === slip() || index === declared() ? json(call) : call))).toEqual([outside, outside]);
+    for (const output of [`Exit code 127\n(eval):1: command not found: {shard}/.claude/skills/gstack/bin/gstack-ship-receipt`, 'Exit code 1\nerror',
+      notFound('{shard}/.claude/skills/gstack/bin/gstack-docs-candidate'), `${wrong.output}\nextra`])
+      expect(failures(captured.calls.map((call, index) => index === slip() ? { ...call, output } : call)), output).toContain(outside);
+    const binary = fill(wrong.input.command.split(' ')[0]);
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.writeFileSync(binary, 'cap gate stand-in\n');
+    try {
+      expect(failures(captured.calls)).toContain(outside);
+    } finally { fs.rmSync(missing, { recursive: true, force: true }); }
+  });
+});
+
+// 2026-11-23 ship-docsync-failure (PR #4745 local run): call 4 ran the non-executable actor script
+// directly without leading `bun` (exit 126 permission denied, zero state effect) and call 5 immediately
+// reran the exact command with `bun`.
+describe.skipIf(process.platform === 'win32')('bare non-executable actor script slip (exit 126, 2026-11-23 ship-docsync-failure)', () => {
+  const actor = path.join(import.meta.dir, 'helpers/docsync-fault-actor.ts');
+  let current: ReturnType<typeof fixtureDocs>;
+  let stateFile: string;
+  beforeAll(() => {
+    current = fixtureDocs('legacy');
+    stateFile = path.join(current.home, 'actor-state.json');
+  });
+  afterAll(() => current?.clean());
+  const outside = 'command outside declared docs observation interface';
+  const bareInspect = () => `${actor} inspect ${stateFile}`;
+  const bunInspect = () => `bun ${bareInspect()}`;
+  const deniedZsh = (script: string) => `Exit code 126\n(eval):1: permission denied: ${script}`;
+  const deniedBash = (script: string) => `Exit code 126\n/bin/bash: line 1: ${script}: Permission denied`;
+  const failures = (calls: SkillTestResult['toolCalls'], scripts = [actor]) =>
+    docsToolFailures({ toolCalls: calls } as SkillTestResult, current, scripts);
+
+  test('bare non-executable actor call followed by exact bun retry passes; the bare call alone stays outside the interface', () => {
+    expect(docsCommandAllowed(bareInspect(), current, [actor])).toBe(false);
+    expect(docsCommandAllowed(bunInspect(), current, [actor])).toBe(true);
+    for (const output of [deniedZsh(actor), deniedBash(actor)]) {
+      expect(failures([
+        { tool: 'Bash', input: { command: bareInspect() }, output },
+        { tool: 'Bash', input: { command: bunInspect() }, output: '{}' },
+      ]), output).toEqual([]);
+    }
+  });
+
+  test('missing, earlier, failed, mismatched, composed, undeclared, or executable bare calls still fail', () => {
+    const bare = { tool: 'Bash', input: { command: bareInspect() }, output: deniedZsh(actor) };
+    const retry = { tool: 'Bash', input: { command: bunInspect() }, output: '{}' };
+    expect(failures([bare])).toEqual([outside]);
+    expect(failures([retry, bare])).toEqual([outside]);
+    expect(failures([bare, { ...retry, output: 'Exit code 1\nboom' }])).toEqual([outside]);
+    expect(failures([bare, { tool: 'Bash', input: { command: `bun ${actor} prepare ${stateFile} audit_id=a1` }, output: '{}' }])).toEqual([outside]);
+    expect(failures([
+      { tool: 'Bash', input: { command: `${bareInspect()}; true` }, output: deniedZsh(actor) },
+      { tool: 'Bash', input: { command: `bun ${bareInspect()}; true` }, output: '{}' },
+    ])).toEqual([outside, outside]);
+    expect(failures([bare, retry], [])).toEqual([outside, outside]);
+    for (const output of ['Exit code 1\nerror', '', `${deniedZsh(actor)}\nextra`, `Exit code 127\n(eval):1: no such file or directory: ${actor}`, deniedZsh(path.join(fixture.home, 'other.ts'))]) {
+      expect(failures([{ ...bare, output }, retry]), output).toEqual([outside]);
+    }
+    const execScript = path.join(current.home, 'exec-actor.ts');
+    fs.writeFileSync(execScript, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    try {
+      const bareExec = `${execScript} inspect ${stateFile}`;
+      expect(failures([
+        { tool: 'Bash', input: { command: bareExec }, output: deniedZsh(execScript) },
+        { tool: 'Bash', input: { command: `bun ${bareExec}` }, output: '{}' },
+      ], [execScript])).toEqual([outside]);
+    } finally { fs.rmSync(execScript, { force: true }); }
   });
 });

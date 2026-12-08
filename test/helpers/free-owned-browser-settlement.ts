@@ -15,9 +15,10 @@ import type { eligibleFreeRetryFiles as EligibleFreeRetryFiles } from '../../scr
 const ROOT = path.resolve(import.meta.dir, '../..');
 
 export const SETTLEMENT_MODE_GROUPS = {
-  lifecycle: ['success', 'failure', 'timeout', 'cancel', 'cancel-force', 'cancel-cold-probes', 'settle-cold-probes', 'settle-slow-exit', 'cancel-vanishing-record'],
+  lifecycle: ['success', 'failure', 'timeout', 'cancel', 'cancel-force', 'cancel-cold-probes', 'settle-cold-probes', 'settle-slow-exit', 'cancel-vanishing-record',
+    'identity-probe-exit'],
   ownership: ['endpoint-mix', 'full-state-mix', 'terminal-mix', 'chromium-mix', 'replaced-pid', 'stale-child-start', 'replaced-start',
-    'exit-environment-race', 'unavailable-environment', 'directory-remove-failure'],
+    'exit-environment-race', 'exit-mm-empty-environ', 'live-empty-environ', 'unavailable-environment', 'directory-remove-failure'],
 } as const;
 
 const OWNERSHIP_ACTOR = `
@@ -73,7 +74,12 @@ if (role === 'leaf') {
       process.exit(0);
     };
     if (mode === 'cancel-cold-probes') setTimeout(finish, 2200);
-    else if (mode === 'exit-environment-race') setTimeout(finish, 200);
+    else if (mode === 'cancel-vanishing-record') {
+      const until = Date.now() + 3000;
+      const awaitObserver = () => fs.existsSync(file('.vanished')) || Date.now() > until ? finish() : setTimeout(awaitObserver, 10);
+      awaitObserver();
+    }
+    else if (mode === 'exit-environment-race' || mode === 'exit-mm-empty-environ') setTimeout(finish, 200);
     else finish();
   });
 } else if (role === 'shard') {
@@ -106,24 +112,28 @@ if (role === 'leaf') {
 } else if (role === 'harness') {
   if (mode === 'settle-cold-probes') Object.defineProperty(process, 'platform', {value:'darwin'});
   let spy;
-  if (['replaced-start', 'exit-environment-race', 'unavailable-environment', 'settle-slow-exit'].includes(mode)) {
+  if (['replaced-start', 'exit-environment-race', 'exit-mm-empty-environ', 'live-empty-environ', 'unavailable-environment', 'settle-slow-exit'].includes(mode)) {
     const original = fs.readFileSync;
     spy = spyOn(fs, 'readFileSync').mockImplementation((filename, ...args) => {
       const value = original(filename, ...args);
       if (mode === 'settle-slow-exit' && String(filename).endsWith('/environ') && fs.existsSync(file('.interrupted'))) Bun.sleepSync(300);
       if (String(filename).endsWith('/environ') && fs.existsSync(file('.ready'))
-        && (mode === 'unavailable-environment' || mode === 'exit-environment-race' && fs.existsSync(file('.interrupted')))) {
+        && (mode === 'unavailable-environment' || mode === 'live-empty-environ'
+          || (mode === 'exit-environment-race' || mode === 'exit-mm-empty-environ') && fs.existsSync(file('.interrupted')))) {
         const own = JSON.parse(original(file('.ready'), 'utf8'));
         if (String(filename) === '/proc/' + own.state.pid + '/environ') {
-          fs.appendFileSync(file('.denials'), 'denied\\n');
+          fs.appendFileSync(file('.denials'), mode.endsWith('empty-environ') ? 'empty\\n' : 'denied\\n');
+          if (mode.endsWith('empty-environ')) return '';
           throw Object.assign(new Error('controlled unavailable environment ' + own.state.token), {code:'EACCES', path:String(filename)});
         }
       }
-      if (String(filename).endsWith('/stat') && fs.existsSync(file('.replace-start'))) {
+      if (String(filename).endsWith('/stat') && (fs.existsSync(file('.replace-start')) || mode === 'exit-mm-empty-environ' && fs.existsSync(file('.interrupted')))) {
         const own = JSON.parse(original(file('.ready'), 'utf8'));
         if (String(filename) === '/proc/' + own.state.pid + '/stat') {
           const split = value.lastIndexOf(') ') + 2;
-          const fields = value.slice(split).trim().split(/\\s+/); fields[19] = String(Number(fields[19]) + 1);
+          const fields = value.slice(split).trim().split(/\\s+/);
+          if (mode === 'exit-mm-empty-environ') fields[6] = String(Number(fields[6]) | 4);
+          else fields[19] = String(Number(fields[19]) + 1);
           return value.slice(0, split) + fields.join(' ');
         }
       }
@@ -156,9 +166,11 @@ if (role === 'leaf') {
   }
   try {
     const {runFreeShard} = await import(${JSON.stringify(path.join(ROOT, 'scripts/test-free-shards.ts'))});
+    const {sharedFreeHome} = await import(${JSON.stringify(path.join(ROOT, 'scripts/lib/free-home-guard.ts'))});
     const result = await runFreeShard(['ownership-fixture'], 1, 1, {
       rootDir:${JSON.stringify(ROOT)}, quiet:true, log:() => {}, wallTimeoutMs:mode === 'timeout' ? 1200 : 15000,
-      env:mode.endsWith('cold-probes') ? {...process.env, PATH:process.env.GSTACK_FIXTURE_PATH} : process.env,
+      homeGuard:sharedFreeHome,
+      env:process.env.GSTACK_FIXTURE_PATH ? {...process.env, PATH:process.env.GSTACK_FIXTURE_PATH} : process.env,
       commandFor:() => ({command:process.execPath, args:[import.meta.filename, 'shard', directory, mode]}),
     });
     write(file('.result'), result);
@@ -180,7 +192,8 @@ function ownershipProcessAlive(identity: { pid: number; start: string; ticks: st
 /** The caller passes the runner's retry-eligibility rule: an unattributed settlement failure must never be retried. */
 export function registerOwnedBrowserSettlementCases(modes: readonly string[], { eligibleFreeRetryFiles }: { eligibleFreeRetryFiles: typeof EligibleFreeRetryFiles }): void {
   for (const mode of modes) {
-    test.skipIf(process.platform === 'win32' || ((['replaced-start', 'exit-environment-race', 'unavailable-environment', 'settle-slow-exit', 'cancel-vanishing-record'].includes(mode) || mode.endsWith('cold-probes')) && process.platform !== 'linux'))(mode, async () => {
+    const probeShim = mode.endsWith('cold-probes') || mode === 'identity-probe-exit';
+    test.skipIf(process.platform === 'win32' || ((['replaced-start', 'exit-environment-race', 'exit-mm-empty-environ', 'live-empty-environ', 'unavailable-environment', 'settle-slow-exit', 'cancel-vanishing-record'].includes(mode) || probeShim) && process.platform !== 'linux'))(mode, async () => {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'free-owned-browser-'));
       const actor = path.join(directory, 'actor.ts');
       fs.writeFileSync(actor, OWNERSHIP_ACTOR);
@@ -189,18 +202,54 @@ export function registerOwnedBrowserSettlementCases(modes: readonly string[], { 
       if (mode.endsWith('cold-probes')) {
         fs.mkdirSync(bin);
         for (const tool of ['ps', 'pgrep']) {
-          fs.writeFileSync(path.join(bin, tool), `#!/usr/bin/env bun
+          const realTool = Bun.which(tool);
+          if (!realTool) throw new Error(`missing required probe tool: ${tool}`);
+          const shim = [
+            '#!/bin/sh',
+            'set -u',
+            `log=${JSON.stringify(probeLog)}`,
+            'delay=0.35',
+            String.raw`dq='"'`,
+            String.raw`bs='\'`,
+            'args_json=""',
+            'for a in "$@"; do',
+            '  [ "$a" = "lstart=" ] && delay=1.7',
+            '  case "$a" in',
+            String.raw`    *"$bs"*|*"$dq"*) esc=$(printf '%s' "$a" | sed 's/\\/\\\\/g; s/"/\\"/g') ;;`,
+            '    *) esc=$a ;;',
+            '  esac',
+            '  if [ -n "$args_json" ]; then args_json="$args_json,$dq$esc$dq"; else args_json="$dq$esc$dq"; fi',
+            'done',
+            String.raw`printf '{"event":"start","pid":%d,"parent":%d,"at":%s,"args":[%s]}\n' "$$" "$PPID" "$(date +%s%3N)" "$args_json" >> "$log"`,
+            'sleep "$delay" </dev/null >/dev/null 2>&1',
+            `timeout 1 ${JSON.stringify(realTool)} "$@"`,
+            'code=$?',
+            String.raw`printf '{"event":"complete","pid":%d,"parent":%d,"at":%s,"args":[%s]}\n' "$$" "$PPID" "$(date +%s%3N)" "$args_json" >> "$log"`,
+            'exit "$code"',
+            '',
+          ].join('\n');
+          fs.writeFileSync(path.join(bin, tool), shim, { mode: 0o755 });
+        }
+      } else if (mode === 'identity-probe-exit') {
+        // Run 44850005025 (quick-bun-default, 41729a02): an owned browser child exited while the runner's
+        // `ps -o lstart=` identity probe ran, and the shard failed with 'native process identity unavailable'.
+        // This ps kills the recorded Chromium child during its first identity probe, then answers as the real ps.
+        fs.mkdirSync(bin);
+        fs.writeFileSync(path.join(bin, 'ps'), `#!/usr/bin/env bun
   import * as fs from 'node:fs';
   const args = process.argv.slice(2);
-  const record = (event) => fs.appendFileSync(${JSON.stringify(probeLog)}, JSON.stringify({event, pid:process.pid, parent:process.ppid, at:Date.now(), args}) + '\\n');
-  record('start');
-  await Bun.sleep(args.includes('lstart=') ? 1700 : 350);
-  const child = Bun.spawn([${JSON.stringify(Bun.which(tool))}, ...args], {stdout:'inherit', stderr:'inherit', timeout:1000});
-  const code = await child.exited;
-  record('complete');
-  process.exit(code);
+  const ready = ${JSON.stringify(path.join(directory, 'owned.ready'))};
+  const marker = ${JSON.stringify(path.join(directory, 'owned.probe-exit'))};
+  const pid = Number(args[args.indexOf('-p') + 1]);
+  if (args.includes('lstart=') && !fs.existsSync(marker) && fs.existsSync(ready) && JSON.parse(fs.readFileSync(ready, 'utf8')).state.chromiumPid === pid) {
+    process.kill(pid, 'SIGKILL');
+    for (const until = Date.now() + 1000; Date.now() < until; await Bun.sleep(5)) {
+      try { if (/\\) [ZX] /.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'))) break; } catch { break; }
+    }
+    fs.writeFileSync(marker, String(pid));
+  }
+  process.exit(await Bun.spawn([${JSON.stringify(Bun.which('ps'))}, ...args], {stdout:'inherit', stderr:'inherit', timeout:1000}).exited);
   `, { mode: 0o755 });
-        }
       }
       const waitFor = async (filename: string) => {
         const deadline = Date.now() + 8000;
@@ -218,7 +267,7 @@ export function registerOwnedBrowserSettlementCases(modes: readonly string[], { 
         processes.push(sibling);
         await waitFor(path.join(directory, 'sibling.ready'));
         const harness = Bun.spawn([process.execPath, actor, 'harness', directory, mode], {
-          env: mode.endsWith('cold-probes') ? { ...process.env, PATH: bin + path.delimiter + process.env.PATH, GSTACK_FIXTURE_PATH: process.env.PATH } : process.env,
+          env: probeShim ? { ...process.env, PATH: bin + path.delimiter + process.env.PATH, GSTACK_FIXTURE_PATH: process.env.PATH } : process.env,
           stdout: 'ignore', stderr: 'pipe',
         });
         processes.push(harness);
@@ -241,12 +290,13 @@ export function registerOwnedBrowserSettlementCases(modes: readonly string[], { 
         expect(output).not.toContain(own.state.token);
         expect(output).not.toContain(other.state.token);
         const invalid = ['full-state-mix', 'terminal-mix', 'chromium-mix', 'replaced-pid', 'stale-child-start', 'replaced-start',
-          'unavailable-environment', 'directory-remove-failure', 'settle-cold-probes'].includes(mode);
-        expect(result.status).toBe(mode === 'timeout' ? 'timed-out' : invalid || mode === 'failure' || mode.startsWith('cancel') ? 'failed' : 'passed');
-        expect(result.unattributedFailures).toBe(invalid || mode === 'timeout' || mode.startsWith('cancel') ? 1 : 0);
+          'live-empty-environ', 'unavailable-environment', 'directory-remove-failure', 'settle-cold-probes'].includes(mode);
+        expect(result.status, output).toBe(mode === 'timeout' ? 'timed-out' : invalid || mode === 'failure' || mode.startsWith('cancel') ? 'failed' : 'passed');
+        expect(result.unattributedFailures, output).toBe(invalid || mode === 'timeout' || mode.startsWith('cancel') ? 1 : 0);
         // Run 13 (feaa28d) and a 16-vCPU stress run: the cancelled daemon's state file
         // vanished between the existence check and the read ('browser ownership unavailable').
         if (mode === 'cancel-vanishing-record') expect(fs.existsSync(path.join(directory, 'owned.vanished'))).toBe(true);
+        if (mode === 'identity-probe-exit') expect(fs.existsSync(path.join(directory, 'owned.probe-exit'))).toBe(true);
         if (invalid) {
           expect(fs.existsSync(path.dirname(own.stateFile))).toBe(true);
           expect(fs.existsSync(path.join(directory, 'owned.interrupted'))).toBe(mode === 'directory-remove-failure');
@@ -279,13 +329,13 @@ export function registerOwnedBrowserSettlementCases(modes: readonly string[], { 
           await Bun.sleep(300);
           expect(fs.readFileSync(probeLog, 'utf8')).toBe(before);
         }
-        expect(own.owned.map(ownershipProcessAlive)).toEqual(mode === 'unavailable-environment'
+        expect(own.owned.map(ownershipProcessAlive)).toEqual(mode === 'unavailable-environment' || mode === 'live-empty-environ'
           ? [true, true, true] : [mode === 'replaced-start', false, false]);
         expect(other.owned.map(ownershipProcessAlive)).toEqual([true, true, true]);
         expect(fs.existsSync(path.join(directory, 'sibling.interrupted'))).toBe(false);
         expect(fs.existsSync(path.join(directory, 'sibling.http'))).toBe(false);
         expect(fs.existsSync(path.join(directory, 'owned.http'))).toBe(false);
-        if (mode === 'exit-environment-race' || mode === 'unavailable-environment') expect(fs.existsSync(path.join(directory, 'owned.denials'))).toBe(true);
+        if (['exit-environment-race', 'exit-mm-empty-environ', 'live-empty-environ', 'unavailable-environment'].includes(mode)) expect(fs.existsSync(path.join(directory, 'owned.denials'))).toBe(true);
       } finally {
         for (const name of ['owned', 'sibling']) {
           const receipt = path.join(directory, `${name}.ready`);

@@ -16,13 +16,13 @@
       "status": "planned",
       "estimatedMs": 217184,
       "budget": {
-        "timeoutMs": 3720000,
+        "timeoutMs": 2520000,
         "source": "registered",
         "policyId": "skill-e2e-plan-mode-no-op-existing-retry-v1"
       }
     },
     {
-      "file": "test/skill-e2e-cso.test.ts",
+      "file": "test/skill-e2e-retro.test.ts",
       "slice": 1,
       "status": "planned",
       "estimatedMs": 227394

@@ -685,6 +685,101 @@ process.stdout.write(execFileSync(process.execPath, ['-e', 'process.stdout.write
     expect(staged[0]).not.toContain("_unattributed");
   });
 
+  describe("a loopback gbrain serve --http over the local engine is a local brain (#3539)", () => {
+    const PG = { engine: "postgres", database_url: "postgresql://u@localhost:5432/brain" };
+    const loopback = { mcpServers: { gbrain: { type: "http", url: "http://127.0.0.1:3131/mcp", headers: { Authorization: "Bearer x" } } } };
+    const remote = { mcpServers: { gbrain: { type: "http", url: "http://fixture.invalid/mcp" } } };
+    function gbrainConfig(cfg: Record<string, unknown>): void {
+      mkdirSync(join(home, ".gbrain"), { recursive: true });
+      writeFileSync(join(home, ".gbrain", "config.json"), JSON.stringify(cfg));
+    }
+    function claudeJson(cfg: unknown): void {
+      writeFileSync(join(home, ".claude.json"), JSON.stringify(cfg));
+    }
+    function outgoing(): string[] {
+      const root = join(env.GSTACK_HOME, "transcripts");
+      return existsSync(root) ? readdirSync(root, { recursive: true }).map(String).filter((f: string) => f.endsWith(".md")) : [];
+    }
+    // The fixture gbrain answers `import` but not the landing lookup, so an
+    // imported page stops at imported_unverified; either way it went through
+    // `gbrain import` into a per-repository transcript source, not the
+    // remote-http staging.
+    const importedEntry = {
+      status: expect.stringMatching(/^(ingested|imported_unverified)$/),
+      source_id: expect.stringMatching(/^gstack-transcripts-/),
+    };
+
+    it("imports through gbrain instead of staging for a brain admin", () => {
+      scanner("clean");
+      gbrainConfig(PG);
+      claudeJson(loopback);
+      const path = attributed(source());
+      const r = run([]);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).not.toContain("remote-http mode");
+      expect(imported()).toHaveLength(1);
+      expect(outgoing()).toEqual([]);
+      expect(sessions()[path]).toMatchObject(importedEntry);
+    });
+
+    it("keeps staging for a non-loopback URL even with a local engine", () => {
+      scanner("clean");
+      gbrainConfig(PG);
+      claudeJson(remote);
+      const path = attributed(source());
+      expect(run([]).status).toBe(0);
+      expect(imported()).toEqual([]);
+      expect(outgoing()).toHaveLength(1);
+      expect(sessions()[path]).toMatchObject({ status: "staged", source_id: "remote-http" });
+    });
+
+    it("keeps staging for a loopback URL over a local PGLite (Path 4 split-engine through a tunnel)", () => {
+      scanner("clean");
+      gbrainConfig({ engine: "pglite", database_path: join(home, ".gbrain", "brain.pglite") });
+      claudeJson(loopback);
+      const path = attributed(source());
+      expect(run([]).status).toBe(0);
+      expect(imported()).toEqual([]);
+      expect(outgoing()).toHaveLength(1);
+      expect(sessions()[path]).toMatchObject({ status: "staged", source_id: "remote-http" });
+    });
+
+    it("keeps staging for a loopback URL when gbrain's config carries remote_mcp", () => {
+      scanner("clean");
+      gbrainConfig({ ...PG, remote_mcp: { mcp_url: "http://127.0.0.1:3131/mcp" } });
+      claudeJson(loopback);
+      const path = attributed(source());
+      expect(run([]).status).toBe(0);
+      expect(imported()).toEqual([]);
+      expect(outgoing()).toHaveLength(1);
+      expect(sessions()[path]).toMatchObject({ status: "staged", source_id: "remote-http" });
+    });
+
+    const stdio = { mcpServers: { gbrain: { type: "stdio", command: "gbrain", args: ["serve"] } } };
+    for (const [label, local] of [["loopback http", loopback], ["stdio", stdio]] as const) {
+      it(`re-imports pages left staged by an earlier remote-http run once the brain is local (${label})`, () => {
+        scanner("clean");
+        claudeJson(remote);
+        const path = attributed(source());
+        expect(run([]).status).toBe(0);
+        expect(sessions()[path]).toMatchObject({ status: "staged", source_id: "remote-http" });
+        // Still remote: the staged page counts as unchanged, as before.
+        expect(run(["--probe"]).stdout).toMatch(/Unchanged:\s+1/);
+
+        gbrainConfig(PG);
+        claudeJson(local);
+        const probe = run(["--probe"]);
+        expect(probe.stdout).toMatch(/New \(never ingested\):\s+1/);
+        expect(probe.stdout).toMatch(/Unchanged:\s+0/);
+        const r = run(["--incremental"]);
+        expect(r.status, r.stderr).toBe(0);
+        expect(imported()).toHaveLength(1);
+        expect(sessions()[path]).toMatchObject(importedEntry);
+        expect(run(["--probe"]).stdout).toMatch(/Unchanged:\s+1/);
+      });
+    }
+  });
+
   it("scans remote-http pages before persistent staging", () => {
     scanner("clean");
     writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { gbrain: { type: "http", url: "http://fixture.invalid/mcp" } } }));
@@ -877,7 +972,7 @@ function runScript(args: string[], env: Record<string, string> = {}): { stdout: 
   const result = spawnSync("bun", [SCRIPT, ...args], {
     encoding: "utf-8",
     timeout: 30000,
-    env: { ...process.env, ...env },
+    env: { ...process.env, CLAUDE_CONFIG_DIR: "", CODEX_HOME: "", ...env },
   });
   return {
     stdout: result.stdout || "",
@@ -2320,5 +2415,97 @@ describe("#2392: transcript ingest honors per-remote trust policy", () => {
     expect(r.stdout).not.toMatch(/skipped \(policy/);
 
     rmSync(home, { recursive: true, force: true });
+  });
+});
+
+// ── HARN-204: Claude Code and Codex config-root overrides ─────────────────
+
+describe("transcript roots honor CLAUDE_CONFIG_DIR and CODEX_HOME", () => {
+  const CLAUDE_SESSION =
+    `{"type":"user","message":{"role":"user","content":"hi"},"timestamp":"2026-05-01T00:00:00Z","cwd":"/tmp/foo"}\n` +
+    `{"type":"assistant","message":{"role":"assistant","content":"hello"},"timestamp":"2026-05-01T00:00:01Z"}\n`;
+  let home: string;
+  let gstackHome: string;
+
+  beforeEach(() => {
+    home = realpathSync(makeTestHome());
+    gstackHome = join(home, ".gstack");
+  });
+  afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+  function claudeSession(configRoot: string, project: string, id: string): string {
+    const dir = join(configRoot, "projects", project);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${id}.jsonl`);
+    writeFileSync(file, CLAUDE_SESSION, "utf-8");
+    return file;
+  }
+
+  function codexSession(codexRoot: string, id: string): string {
+    const stamp = new Date().toISOString();
+    const dir = join(codexRoot, "sessions", ...stamp.slice(0, 10).split("-"));
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `rollout-${id}.jsonl`);
+    writeFileSync(file, [
+      { type: "session_meta", timestamp: stamp, payload: { id, cwd: "/tmp/foo" } },
+      { type: "response_item", timestamp: stamp, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    return file;
+  }
+
+  function probe(env: Record<string, string>): string {
+    const r = runScript(["--probe", "--include-unattributed"], { HOME: home, GSTACK_HOME: gstackHome, ...env });
+    expect(r.exitCode).toBe(0);
+    return r.stdout;
+  }
+
+  it("walks CLAUDE_CONFIG_DIR/projects when ~/.claude is missing", () => {
+    const configDir = join(home, "isolated", "claude-config");
+    claudeSession(configDir, "tmp-foo", "override-session");
+    expect(existsSync(join(home, ".claude"))).toBe(false);
+    expect(probe({ CLAUDE_CONFIG_DIR: configDir })).toContain("Total files in window: 1");
+  });
+
+  it("walks CODEX_HOME/sessions when ~/.codex is missing", () => {
+    const codexHome = join(home, "isolated", "codex-home");
+    codexSession(codexHome, "override");
+    expect(existsSync(join(home, ".codex"))).toBe(false);
+    expect(probe({ CODEX_HOME: codexHome })).toContain("Total files in window: 1");
+  });
+
+  it("an override replaces the home default instead of adding to it", () => {
+    const configDir = join(home, "claude-config");
+    const codexHome = join(home, "codex-home");
+    claudeSession(configDir, "tmp-foo", "override-session");
+    codexSession(codexHome, "override");
+    claudeSession(join(home, ".claude"), "tmp-foo", "home-session");
+    codexSession(join(home, ".codex"), "home");
+    expect(probe({ CLAUDE_CONFIG_DIR: configDir, CODEX_HOME: codexHome })).toContain("Total files in window: 2");
+  });
+
+  it("empty or whitespace-only values fall back to ~/.claude and ~/.codex", () => {
+    claudeSession(join(home, ".claude"), "tmp-foo", "home-session");
+    codexSession(join(home, ".codex"), "home");
+    expect(probe({ CLAUDE_CONFIG_DIR: "", CODEX_HOME: "" })).toContain("Total files in window: 2");
+    expect(probe({ CLAUDE_CONFIG_DIR: "   ", CODEX_HOME: "\t \n" })).toContain("Total files in window: 2");
+  });
+
+  it("resolves the roots from the environment with trimming and home fallbacks", async () => {
+    const { claudeConfigRoot, codexHomeRoot } = await import("../bin/gstack-memory-ingest");
+    const { homedir } = await import("os");
+    expect(claudeConfigRoot({ CLAUDE_CONFIG_DIR: " /srv/claude " })).toBe("/srv/claude");
+    expect(codexHomeRoot({ CODEX_HOME: "/srv/codex" })).toBe("/srv/codex");
+    for (const blank of [undefined, "", "  ", "\t\n"]) {
+      expect(claudeConfigRoot({ CLAUDE_CONFIG_DIR: blank })).toBe(join(homedir(), ".claude"));
+      expect(codexHomeRoot({ CODEX_HOME: blank })).toBe(join(homedir(), ".codex"));
+    }
+  });
+
+  it("reaches an override through a symlinked root, as on macOS /var", () => {
+    const real = join(home, "real-config");
+    claudeSession(real, "tmp-foo", "linked-session");
+    const link = join(home, "linked-config");
+    symlinkSync(real, link);
+    expect(probe({ CLAUDE_CONFIG_DIR: link })).toContain("Total files in window: 1");
   });
 });

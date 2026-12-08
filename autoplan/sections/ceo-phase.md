@@ -11,11 +11,16 @@ announcement. Dispatching a reviewer never completes its step.
 - Premises: accept reasonable ones (P6). Queue clearly-wrong/challenged premises
   as User Challenges for Phase 4: assumption, reason and cost of proceeding.
   The user decides there; never stop mid-pipeline.
+- List each part the plan adds to gstack (skill, step, instruction, check, default) with its
+  evidence or owned, dated test plan; a missing one is a finding.
+- Zero-LLM baseline: for any LLM step, answer "What does a deterministic (zero-LLM)
+  baseline get, and what measured delta justifies LLM latency and tokens?" with evidence
+  or a test plan (else note "no LLM step"); a missing answer is a finding.
 - Alternatives: pick highest completeness (P1). If tied, pick simplest (P5).
   If top 2 are close → mark TASTE DECISION.
 - Scope expansion: in blast radius + <1d CC → approve (P2). Outside → defer to TODOS.md (P3).
   Duplicates → reject (P4). Borderline (3-5 files) → mark TASTE DECISION.
-- All 11 review sections: run fully, auto-decide each issue, log every decision.
+- Restrictions/defaults: concrete named harm only (internal records to configured AI endpoints are not public exposure); state cost on narrowing options and never default `(recommended)` without named harm.
 
 **Required execution checklist (CEO):**
 
@@ -38,8 +43,7 @@ Before every spec dispatch, including after each accepted spec fix, run:
 ```bash
 bun "<SNAPSHOT_TOOL>" amend-input ceo "<ACTIVE_PLAN>" "<CEO_STEP0_CHECKPOINT>" "<RESTORE_PATH>" "<methodologyPath>"
 ```
-This applies the recorded requirements and exports the complete current
-`Implementation plan`. Keep returned `checkpointPath` as the amendment baseline;
+Keep returned `checkpointPath` as the amendment baseline;
 use returned `reviewInputPath` as `<CEO_SPEC_INPUT>`. Read that file at every
 returned `readRanges` offset/limit through EOF, then read the CEO scope summary in full.
 Reconcile dispositions, scope counts, proposal IDs and actual heading/test references
@@ -88,11 +92,11 @@ IMPORTANT: Do NOT read or execute any SKILL.md files or paths containing skills/
   Challenge the strategic foundations: Are the premises valid or assumed? Is this the
   right problem to solve, or is there a reframing that would be 10x more impactful?
   What alternatives were dismissed too quickly? What competitive or market risks are
-  unaddressed? What scope decisions will look foolish in 6 months? Be adversarial.
+  unaddressed? What scope decisions will look foolish in 6 months? Concrete harms only (no invented holds; internal records to configured AI endpoints are not public exposure). Be adversarial.
   No compliments. Just the strategic blind spots.
   File: <CEO_INPUT>
 
-Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for `<prepared-prompt-file>`; never interpolate user text into shell source. Request a severity (Critical, High, Medium or Low) per finding and a final Recommendation: <action> because <specific reason> line, including an explicit no-findings rationale.
+Write the **complete prompt and context**, including actual plan/spec/source, to a private file. Substitute its shell-quoted path for `<prepared-prompt-file>`; never interpolate user text into shell source. Request severity (Critical, High, Medium or Low) per finding, a Recommendation: <action> because <reason> line, and `VERDICT: CLEAN` or `VERDICT: FINDINGS` as the last line.
 
 ```bash
 # GSTACK_ACTIVE_HOST names the harness, never the model.
@@ -108,10 +112,9 @@ fi
 
 _REPO_ROOT=$(git rev-parse --show-toplevel) || { echo 'ERROR: not in a git repo' >&2; exit 1; }
 _OUTSIDE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/gstack-outside.XXXXXXXX") || exit 1
-trap 'rm -rf "$_OUTSIDE_TMP"' EXIT
+trap 'rm -r "$_OUTSIDE_TMP"' EXIT
 _OUTSIDE_INPUT="$_OUTSIDE_TMP/prompt"
 cat -- '<prepared-prompt-file>' >"$_OUTSIDE_INPUT" || exit 1
-
 _CODEX_PROBE="$HOME/.claude/skills/gstack/bin/gstack-codex-probe"
 export _CODEX_DEADLINE=$(($(date +%s)+540)); _CODEX_OUT=$("$_CODEX_PROBE" role-ready exec) || exit $?
 _CODEX_SEL=$(echo "$_CODEX_OUT" | sed -n 's/^CODEX_SEL: //p')
@@ -191,5 +194,5 @@ The review work above ends here. Now load the shared close steps afresh, even if
 read earlier. Use phase `ceo`, checkpoint `<CEO_STEP0_CHECKPOINT>`, and this phase's
 `methodologyPath`. Keep this checkpoint for this invocation; review exports do not replace it.
 
-> **STOP.** Before closing a review phase, after its reviews finish and before announcing completion or loading the next phase (read afresh at each exit), Read `~/.claude/skills/gstack/autoplan/sections/phase-close.md` and execute it
+> **STOP.** Before closing a review phase (read afresh at each exit), Read `~/.claude/skills/gstack/autoplan/sections/phase-close.md` and execute it
 > in full. Do not work from memory — that section is the source of truth for this step.

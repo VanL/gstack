@@ -18,9 +18,10 @@
  *      wait, run the steps in order, close the tab. Nothing persists between
  *      `aside repl` calls and tabs die with the script, so a render is always
  *      a single script.
- *   3. Artifacts are written inside Aside's sandbox (`pwd` = the per-run
- *      session directory; the sandbox `fs` cannot write anywhere else), the
- *      script prints `ASIDE_DIR=<pwd>`, and this module copies them out.
+ *   3. Artifacts come back over stdout as `ARTIFACT <step> <base64>` lines and
+ *      this module writes them to each step's `out`. A one-shot `aside repl`
+ *      deletes its session directory when the script ends and its sandbox
+ *      refuses every other path, so nothing saved to disk survives (#4784).
  *   4. PDFs go through raw CDP `Page.printToPDF` (via `page._sendToTarget`)
  *      so header/footer templates, tagged PDF, and document outline keep
  *      working — `page.pdf()` exposes only the Playwright subset.
@@ -76,10 +77,13 @@ export type AsideProbe =
   | { ok: true; version: string }
   | { ok: false; reason: 'NEEDS_ASIDE' | 'ASIDE_NOT_RUNNING'; detail: string };
 
-/** Same probe the skills run in BROWSER SETUP: binary present, app answering. */
-export function probeAside(timeoutMs = 30_000): AsideProbe {
+/** Same probe the skills run in BROWSER SETUP: binary present, app answering. Aside ships only for macOS, so any other platform answers NEEDS_ASIDE without spawning. */
+export function probeAside(timeoutMs = 30_000, platform: NodeJS.Platform = process.platform): AsideProbe {
   if (process.env.GSTACK_SKIP_ASIDE === '1') {
     return { ok: false, reason: 'NEEDS_ASIDE', detail: 'GSTACK_SKIP_ASIDE=1 — Aside skipped by request' };
+  }
+  if (platform !== 'darwin') {
+    return { ok: false, reason: 'NEEDS_ASIDE', detail: `Aside is macOS-only (this is ${platform})` };
   }
   const which = spawnSync('aside', ['--version'], { encoding: 'utf8', timeout: 10_000 });
   if (which.error) {
@@ -199,6 +203,7 @@ export function paperInches(format: string | undefined): [number, number] | unde
 
 const HOOK = `(() => { window.__gstackErrs = window.__gstackErrs || []; const oe = console.error; console.error = (...a) => { window.__gstackErrs.push(a.map(String).join(" ")); oe.apply(console, a); }; window.addEventListener("error", e => window.__gstackErrs.push("uncaught: " + e.message)); })()`;
 
+
 function artifactName(i: number, out: string): string {
   const ext = path.extname(out) || '.bin';
   return `gstack-render-${i}${ext}`;
@@ -241,19 +246,18 @@ export function buildRenderScript(url: string, spec: RenderSpec): string {
       for (const k of ['paperWidth', 'paperHeight', 'landscape', 'marginTop', 'marginRight', 'marginBottom', 'marginLeft', 'displayHeaderFooter', 'headerTemplate', 'footerTemplate', 'printBackground', 'preferCSSPageSize', 'generateTaggedPDF', 'generateDocumentOutline', 'pageRanges', 'scale'] as const) {
         if (o[k] !== undefined) cdp[k] = o[k];
       }
-      L.push(`{ const r = await pg._sendToTarget("Page.printToPDF", ${JSON.stringify(cdp)}); await fs.writeFile(path.join(pwd, ${JSON.stringify(artifactName(i, step.out))}), Buffer.from(r.data, "base64")); console.log("STEP_OK ${i}"); }`);
+      L.push(`{ const r = await pg._sendToTarget("Page.printToPDF", ${JSON.stringify(cdp)}); console.log("ARTIFACT ${i} " + r.data); console.log("STEP_OK ${i}"); }`);
     } else if (step.kind === 'screenshot') {
-      const name = artifactName(i, step.out);
-      const shot: Record<string, unknown> = { path: name, fullPage: step.fullPage !== false };
+      const shot: Record<string, unknown> = { fullPage: step.fullPage !== false };
       if (step.type) shot.type = step.type;
       if (step.quality !== undefined) shot.quality = step.quality;
       setOverride(sized(step));
       if (step.selector) {
-        const sel: Record<string, unknown> = { path: name };
+        const sel: Record<string, unknown> = {};
         if (step.type) sel.type = step.type;
-        L.push(`await pg.locator(${JSON.stringify(step.selector)}).screenshot(${JSON.stringify(sel)});`);
+        L.push(`console.log("ARTIFACT ${i} " + Buffer.from(await pg.locator(${JSON.stringify(step.selector)}).screenshot(${JSON.stringify(sel)})).toString("base64"));`);
       } else {
-        L.push(`await pg.screenshot(${JSON.stringify(shot)});`);
+        L.push(`console.log("ARTIFACT ${i} " + Buffer.from(await pg.screenshot(${JSON.stringify(shot)})).toString("base64"));`);
       }
       setOverride(null);
       L.push(`console.log("STEP_OK ${i}");`);
@@ -262,22 +266,18 @@ export function buildRenderScript(url: string, spec: RenderSpec): string {
       setOverride(sized(step));
       L.push(`{ const v = await pg.evaluate((src) => (0, eval)(src), ${JSON.stringify(step.expression)});`);
       if (step.out) {
-        L.push(`  const name = ${JSON.stringify(artifactName(i, step.out))};`);
-        L.push(`  if (typeof v === "string" && /^data:[^;]+;base64,/.test(v)) await fs.writeFile(path.join(pwd, name), Buffer.from(v.slice(v.indexOf(",") + 1), "base64"));`);
-        L.push(`  else if (typeof v === "string") await fs.writeFile(path.join(pwd, name), v);`);
-        L.push(`  else await fs.writeFile(path.join(pwd, name), JSON.stringify(v));`);
-        L.push(`  console.log("STEP_OK ${i}"); }`);
+        L.push(`  const b = typeof v === "string" && /^data:[^;]+;base64,[A-Za-z0-9+\\/=]*$/.test(v) ? v.slice(v.indexOf(",") + 1) : Buffer.from(typeof v === "string" ? v : JSON.stringify(v), "utf8").toString("base64");`);
+        L.push(`  console.log("ARTIFACT ${i} " + b); console.log("STEP_OK ${i}"); }`);
       } else {
         const max = step.maxInline ?? DEFAULT_MAX_INLINE;
         // One base64 line: the value is page-controlled text, and a newline in it
-        // must never be able to forge ASIDE_DIR= or the sentinel below.
+        // must never be able to forge an ARTIFACT line or the sentinel below.
         L.push(`  const s = typeof v === "string" ? v : JSON.stringify(v); console.log("EVAL ${i} " + Buffer.from(String(s ?? "").slice(0, ${max}), "utf8").toString("base64")); console.log("STEP_OK ${i}"); }`);
       }
     }
   });
   setOverride(null);
   L.push(`console.log("PAGE_ERRORS=" + JSON.stringify(await pg.evaluate(() => window.__gstackErrs || [])));`);
-  L.push(`console.log("ASIDE_DIR=" + pwd);`);
   L.push(`await closeTab(pg);`);
   L.push(`console.log(${JSON.stringify(RENDER_SENTINEL)});`);
   return L.join('\n');
@@ -318,10 +318,10 @@ export function serveDir(root: string, nonce: string = randomBytes(16).toString(
 
 // ─── Async spawn (keeps the loopback server's event loop free) ────────────────
 
-async function runProc(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
+async function runProc(cmd: string, args: string[], timeoutMs: number, env?: Record<string, string | undefined>): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
   let child: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   try {
-    child = Bun.spawn([cmd, ...args], { stdout: 'pipe', stderr: 'pipe', stdin: 'ignore' });
+    child = Bun.spawn([cmd, ...args], { stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', ...(env ? { env } : {}) });
   } catch (e) {
     return { code: null, stdout: '', stderr: '', error: (e as Error).message };
   }
@@ -393,19 +393,17 @@ async function asideRender(spec: RenderSpec): Promise<RenderResult> {
       const errLine = stdout.split('\n').find((l) => /^(\[error|Error:|\w*Error:)/.test(l.trim())) ?? stdout.trim().split('\n').slice(-3).join(' | ');
       return { ok: false, outputs: [], evals, stdout, error: `render script did not finish: ${errLine || 'no output'} (GSTACK_SKIP_ASIDE=1 forces gstack's own browser)` };
     }
-    // Control lines are ours alone (eval output is one base64 token, PAGE_ERRORS
-    // is one JSON line); still take the LAST ASIDE_DIR so nothing earlier wins.
-    const dirs = [...stdout.matchAll(/^ASIDE_DIR=(.+)$/gm)];
-    const dir = dirs.length ? dirs[dirs.length - 1][1].trim() : undefined;
-    if (!dir) return { ok: false, outputs: [], evals, stdout, error: 'render script printed no ASIDE_DIR' };
+    // Control lines are ours alone (every artifact and eval is one base64 token,
+    // PAGE_ERRORS is one JSON line); still take the LAST line per step so nothing earlier wins.
+    const artifacts: Record<number, string> = {};
+    for (const m of stdout.matchAll(/^ARTIFACT (\d+) ([A-Za-z0-9+/=]*)$/gm)) artifacts[Number(m[1])] = m[2];
 
     const outputs: string[] = [];
     for (const [i, step] of spec.steps.entries()) {
       if (!('out' in step) || !step.out) continue;
-      const src = path.join(dir, artifactName(i, step.out));
-      if (!fs.existsSync(src)) return { ok: false, outputs, evals, stdout, error: `step ${i} produced no artifact (${src})` };
+      if (artifacts[i] === undefined) return { ok: false, outputs, evals, stdout, error: `step ${i} produced no artifact (no ARTIFACT ${i} line)` };
       fs.mkdirSync(path.dirname(path.resolve(step.out)), { recursive: true });
-      fs.copyFileSync(src, step.out);
+      fs.writeFileSync(step.out, Buffer.from(artifacts[i], 'base64'));
       outputs.push(step.out);
     }
     return { ok: true, outputs, evals, stdout };
@@ -453,7 +451,9 @@ function executable(p: string): string | null {
 /**
  * Locate gstack's own browse binary: $GSTACK_BROWSE_BIN → $BROWSE_BIN →
  * <root>/browse/dist/browse → <root>/browse/bin/find-browse (per root, repo
- * then install) → `browse` on PATH. Null when nothing resolves.
+ * then install) → `browse` on PATH. Null when nothing resolves. A PATH
+ * `browse` that resolves to a file with another name is skipped: Debian and
+ * Ubuntu ship /usr/bin/browse as a link to xdg-open, which is not gstack's.
  */
 export function resolveBrowseBin(env: NodeJS.ProcessEnv = process.env, roots: string[] = BROWSE_ROOTS): string | null {
   const PATH = env.PATH ?? env.Path ?? '';
@@ -471,7 +471,13 @@ export function resolveBrowseBin(env: NodeJS.ProcessEnv = process.env, roots: st
     const found = r.status === 0 ? executable((r.stdout ?? '').trim()) : null;
     if (found) return found;
   }
-  return Bun.which('browse', { PATH }) ?? null;
+  const onPath = Bun.which('browse', { PATH });
+  if (!onPath) return null;
+  try {
+    return path.basename(fs.realpathSync(onPath)).replace(/\.(exe|cmd|bat)$/i, '') === 'browse' ? onPath : null;
+  } catch {
+    return null;
+  }
 }
 
 /** PdfStepOptions (CDP, inches) → the browse `pdf --from-file` payload (Playwright shapes, string lengths). */
@@ -516,6 +522,90 @@ function screenshotName(i: number, step: ScreenshotStep): string {
  * Aside path, one CLI call per action, artifacts staged under /tmp and copied
  * to the caller's paths. The tab is closed in a finally; the daemon stays up.
  */
+/** The checkout's bin/gstack-browser-ensure next to a browse/dist/browse binary; it installs gstack's Chromium on first use. */
+function browserEnsureBin(bin: string): string | null {
+  const root = /^(.*)[\\/]browse[\\/]dist[\\/]browse(?:\.exe)?$/.exec(bin)?.[1];
+  const ensure = root ? path.join(root, 'bin', 'gstack-browser-ensure') : null;
+  return ensure && fs.existsSync(ensure) ? ensure : null;
+}
+
+type BrowseRunner = { deadline: number; browseEnv: Record<string, string | undefined>; run: (args: string[]) => Promise<string> };
+
+/** browse CLI calls sharing one deadline. A failed call throws its most useful line, plus Chromium's own "No usable sandbox" line when the launch hit one. */
+function browseRunner(bin: string, log: string[], timeoutMs: number): BrowseRunner {
+  const browseEnv = { ...process.env, BROWSE_SESSION: '' };
+  const b: BrowseRunner = {
+    deadline: Date.now() + timeoutMs,
+    browseEnv,
+    run: async (args) => {
+      const r = await runProc(bin, args, Math.max(1_000, Math.min(120_000, b.deadline - Date.now())), b.browseEnv);
+      log.push(`$ browse ${args.join(' ').slice(0, 300)}\n${r.stdout}${r.stderr}`.trim());
+      if (r.error || r.code !== 0) {
+        const lines = (r.stderr || r.stdout || r.error || '').split('\n').map((l) => l.trim()).filter(Boolean);
+        const first = lines.find((l) => /Executable doesn't exist/.test(l)) ?? lines.find((l) => !/^\[browse\] (Starting server|Server failed to start)/.test(l) && !/^[\u2554\u2551\u255a]/.test(l)) ?? lines[0] ?? '';
+        if (/JS execution blocked/.test(`${r.stderr}${r.stdout}`)) {
+          // After `$B cookie-import` the daemon refuses page JS on every other
+          // origin, 127.0.0.1 included; a local-HTML render cannot proceed in it.
+          throw new Error(`browse ${args[0]} refused: the daemon has imported cookies and blocks page JS on other origins (127.0.0.1 included) — restart it ($B stop) before rendering local HTML, or open Aside`);
+        }
+        const fatal = lines.find((l) => l.includes('No usable sandbox'));
+        throw new Error(`browse ${args[0]} failed: ${first}${fatal && fatal !== first ? `\n${fatal}` : ''}`);
+      }
+      return r.stdout;
+    },
+  };
+  return b;
+}
+
+/**
+ * Open a tab, which starts the daemon and gstack's Chromium on first use.
+ * A cold daemon can answer "Unable to connect" once while it comes up, so that
+ * is retried once after a short pause; a missing Chromium is installed once
+ * with gstack-browser-ensure, and the install time does not count against the
+ * deadline.
+ */
+async function openBrowseTab(bin: string, b: BrowseRunner, log: string[]): Promise<number> {
+  const openTab = async () => (await b.run(['newtab', '--json'])).match(/\{[^\n]*"tabId"[^\n]*\}/)?.[0];
+  let opened: string | undefined;
+  try {
+    opened = await openTab();
+  } catch (e) {
+    const message = (e as Error).message;
+    const ensure = /Executable doesn't exist/.test(message) ? browserEnsureBin(bin) : null;
+    if (ensure) {
+      log.push('newtab: Chromium is not installed — running gstack-browser-ensure once');
+      const installStart = Date.now();
+      const installed = await runProc('bash', [ensure, '--quiet'], 600_000, b.browseEnv);
+      b.deadline += Date.now() - installStart;
+      const last = installed.stdout.trim().split('\n').at(-1) ?? '';
+      log.push(`${ensure} --quiet\n${installed.stdout}${installed.stderr}`.trim());
+      if (installed.error || installed.code !== 0) throw new Error(`${message} (gstack-browser-ensure: ${last || installed.error || `exit ${installed.code}`})`);
+      opened = await openTab();
+    } else {
+      if (!/Unable to connect/.test(message)) throw e;
+      log.push('newtab: daemon not up yet — retrying once');
+      await Bun.sleep(1_500);
+      opened = await openTab();
+    }
+  }
+  const tab = opened ? JSON.parse(opened).tabId : undefined;
+  if (typeof tab !== 'number') throw new Error('browse newtab --json returned no tabId');
+  return tab;
+}
+
+/** The cheapest real launch of gstack's browser, for design-build preflight: open one tab, then close it. Null when it opened, else why it did not. */
+export async function launchBrowse(bin: string): Promise<string | null> {
+  const log: string[] = [];
+  const b = browseRunner(bin, log, DEFAULT_TIMEOUT_MS);
+  try {
+    const tab = await openBrowseTab(bin, b, log);
+    await runProc(bin, ['closetab', String(tab)], 15_000, b.browseEnv);
+    return null;
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
+
 export async function renderWithBrowse(spec: RenderSpec, bin: string | null = resolveBrowseBin()): Promise<RenderResult> {
   const outputs: string[] = [];
   const evals: Record<number, string> = {};
@@ -525,21 +615,8 @@ export async function renderWithBrowse(spec: RenderSpec, bin: string | null = re
   const target = pageTarget(spec);
   if (target.kind === 'error') return fail(target.error);
 
-  const deadline = Date.now() + (spec.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const run = async (args: string[]): Promise<string> => {
-    const r = await runProc(bin, args, Math.max(1_000, Math.min(120_000, deadline - Date.now())));
-    log.push(`$ browse ${args.join(' ').slice(0, 300)}\n${r.stdout}${r.stderr}`.trim());
-    if (r.error || r.code !== 0) {
-      const first = (r.stderr || r.stdout || r.error || '').trim().split('\n')[0];
-      if (/JS execution blocked/.test(`${r.stderr}${r.stdout}`)) {
-        // After `$B cookie-import` the daemon refuses page JS on every other
-        // origin, 127.0.0.1 included; a local-HTML render cannot proceed in it.
-        throw new Error(`browse ${args[0]} refused: the daemon has imported cookies and blocks page JS on other origins (127.0.0.1 included) — restart it ($B stop) before rendering local HTML, or open Aside`);
-      }
-      throw new Error(`browse ${args[0]} failed: ${first}`);
-    }
-    return r.stdout;
-  };
+  const b = browseRunner(bin, log, spec.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const run = b.run;
   const copyOut = (src: string, out: string, i: number) => {
     if (!fs.existsSync(src)) throw new Error(`step ${i} produced no artifact (${src})`);
     fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
@@ -553,21 +630,7 @@ export async function renderWithBrowse(spec: RenderSpec, bin: string | null = re
   try {
     work = fs.mkdtempSync(path.join(SAFE_TMP_DIR, 'gstack-render-browse-'));
     srv = openTarget(target);
-    // The first CLI call auto-starts the daemon; on a cold start it can answer
-    // "Unable to connect" once while the server is still coming up. One retry
-    // after a short pause turns that into the wait it really is.
-    const openTab = async () => (await run(['newtab', '--json'])).match(/\{[^\n]*"tabId"[^\n]*\}/)?.[0];
-    let opened: string | undefined;
-    try {
-      opened = await openTab();
-    } catch (e) {
-      if (!/Unable to connect/.test((e as Error).message)) throw e;
-      log.push('newtab: daemon not up yet — retrying once');
-      await Bun.sleep(1_500);
-      opened = await openTab();
-    }
-    tab = opened ? JSON.parse(opened).tabId : undefined;
-    if (typeof tab !== 'number') throw new Error('browse newtab --json returned no tabId');
+    tab = await openBrowseTab(bin, b, log);
     const T = ['--tab-id', String(tab)];
     const js = async (expr: string, extra: string[] = []) => (await run(['js', expr, ...extra, ...T])).replace(/\n$/, '');
     // Poll until truthy. A throw inside the page (e.g. `window.later.ok` before
@@ -644,7 +707,7 @@ export async function renderWithBrowse(spec: RenderSpec, bin: string | null = re
   } catch (e) {
     return fail((e as Error).message);
   } finally {
-    if (tab !== undefined) await runProc(bin, ['closetab', String(tab)], 15_000);
+    if (tab !== undefined) await runProc(bin, ['closetab', String(tab)], 15_000, b.browseEnv);
     srv?.stop();
     if (work) fs.rmSync(work, { recursive: true, force: true });
   }
@@ -653,7 +716,12 @@ export async function renderWithBrowse(spec: RenderSpec, bin: string | null = re
 // ─── Engine choice ───────────────────────────────────────────────────────────
 
 export const NO_BROWSER = 'no browser available';
-export const NO_BROWSER_HELP = "open the Aside app (macOS 15+, aside.com), or run ./setup in the gstack repo to build gstack's own headless browser (or point GSTACK_BROWSE_BIN at a browse binary)";
+/** Recovery advice for a missing browser. Aside ships only for macOS, so other platforms get only the bundled-browser remedies. */
+export function noBrowserHelp(platform: NodeJS.Platform = process.platform): string {
+  const aside = platform === 'darwin' ? 'open the Aside app (macOS 15+, aside.com), or ' : '';
+  return `${aside}run ./setup in the gstack repo to build gstack's own headless browser (or point GSTACK_BROWSE_BIN at a browse binary)`;
+}
+export const NO_BROWSER_HELP = noBrowserHelp();
 
 export type EngineChoice =
   | { engine: 'aside'; version: string }

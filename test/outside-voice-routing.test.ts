@@ -140,8 +140,8 @@ for (const host of ['claude', 'codex'] as const) {
       const text = readFileSync(join(dir, 'SKILL.md'), 'utf8');
       expect(text).toContain('Step 0: Detect platform and base branch');
       expect(text).toContain('Step 3: Get the diff');
-      expect(text).toContain('Step 4.8: Adversarial review (always-on)');
-      expect(text).toContain(host === 'codex' ? 'gstack-claude-code' : 'codex exec');
+      expect(text).toContain('Step 4.8: Edge-case audit (always-on)');
+      expect(text).toContain(host === 'codex' ? 'gstack-claude-code' : 'gstack-outside-voice" run --runner codex-cli');
       expect(text).not.toContain('## Preamble (run first)');
       expect(text.match(/^name:/gm)).toHaveLength(1);
     } finally { rmSync(repo, { recursive: true, force: true }); }

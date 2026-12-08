@@ -173,7 +173,7 @@ describe('complete generated Claude Code wrapper modes', () => {
   });
 
   test('an explicit clean review preserves unknown model identity', () => {
-    const result = shell('review', {RAW_CAPTURE:'{"status":"completed","result":"NO_FINDINGS"}'}, {runtime:BAD_RUNTIME});
+    const result = shell('review', {RAW_CAPTURE:'{"status":"completed","result":"NO_FINDINGS\\nVERDICT: CLEAN"}'}, {runtime:BAD_RUNTIME});
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('NO_FINDINGS');
     expect(result.stdout).toContain('Model: unknown');
@@ -218,7 +218,7 @@ describe('complete generated Claude Code wrapper modes', () => {
     expect(result.stdout).toContain('The plan needs an overflow check.');
     const observed = JSON.parse(fs.readFileSync(CAPTURE, 'utf8'));
     expect(observed.prompt).toBe(PROMPT_TEXT);
-    expect(observed.args).toContain('--model=claude-fable-5-1');
+    expect(observed.args).toContain('--model=claude-fable-5-2');
     expect(result.stdout).not.toContain('Nothing to review');
     expectTempsCleaned();
   });

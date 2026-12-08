@@ -246,6 +246,8 @@ case "$_P_PULL" in
     echo "gstack auto-update: update held ($_P_PULL); nothing was installed or changed, and your current hooks keep running. gstack retries at the next check. Fix now ($_WHERE): $_FF_FIX (setup checks every hook it registers). https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#auto-update-hook-check-unavailable" ;;
   unmerged-files*)
     echo "gstack auto-update: update held ($_P_PULL); an earlier merge, rebase or stash pop left conflicts in the install, and an update would bury them. Fix now ($_WHERE): $_FF_FIX (saves every edit, the unmerged files included, in a rescue ref before it updates). https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#auto-update-unmerged-files" ;;
+  tracked-by-project*|version-reverted*)
+    echo "gstack auto-update: update held ($_P_PULL); nothing was installed or changed. gstack retries at the next check. The full fix: bash $_Q/bin/gstack-ff-update --preflight $_Q. https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#auto-update-tracked-by-project" ;;
   autostash-unrecoverable*)
     echo "gstack auto-update: update held ($_P_PULL); your local edits are where they were and nothing was installed. Look first: git -C $_Q status --short. Fix now ($_WHERE): $_FF_FIX (once the cause above is gone). https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#auto-update-autostash-unrecoverable" ;;
   *)
@@ -313,7 +315,10 @@ CALLER_PID=$(gstack_harness_pid "$PPID")
   #     holder touches the pidfile at step boundaries (after the pull, after
   #     setup), so a legitimately-slow run keeps itself alive. The TTL also
   #     bounds the missing/empty-pidfile states: inside the window they mean
-  #     "just acquired, between mkdir and echo" and are respected.
+  #     "just acquired, between mkdir and the pid write" and are respected.
+  # The take itself is gstack_lock_take (bin/gstack-lock.sh): it creates the
+  # pidfile with O_EXCL, because mkdir's exit status is not a lock on Ubuntu
+  # 26.04's uutils mkdir (two racing updaters both "won" it).
   LOCK_TTL_MINUTES=30
   lock_is_expired() {
     _hb="$LOCK_DIR/pid"
@@ -325,11 +330,18 @@ CALLER_PID=$(gstack_harness_pid "$PPID")
   # mkdir (one rm can land between the other's rm and mkdir). `mv` of the lock
   # dir is atomic — exactly one contender's mv succeeds; the loser's mv fails
   # (ENOENT) and it backs off. The winner reaps the moved-aside dir at leisure.
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  #
+  # The pidfile holds the HOLDER's PID (see #2613 note above; macOS ships
+  # bash 3.2 with no BASHPID — the sh child's $PPID IS this subshell, so the
+  # fallback is exact there). MYPID is captured once, before the take, so the
+  # trap below can prove ownership before removing.
+  MYPID="${BASHPID:-$(sh -c 'echo $PPID')}"
+  . "$(cd "$(dirname "$0")" && pwd)/gstack-lock.sh" 2>/dev/null || { log_entry "SKIP lock_helper_missing"; exit 0; }
+  if ! gstack_lock_take "$LOCK_DIR" pid "$MYPID"; then
     if lock_is_expired; then
       mv "$LOCK_DIR" "$LOCK_DIR.reap.$$" 2>/dev/null || { log_entry "SKIP lock_contested"; exit 0; }
       rm -rf "$LOCK_DIR.reap.$$" 2>/dev/null
-      mkdir "$LOCK_DIR" 2>/dev/null || { log_entry "SKIP lock_contested"; exit 0; }
+      gstack_lock_take "$LOCK_DIR" pid "$MYPID" || { log_entry "SKIP lock_contested"; exit 0; }
       log_entry "RECLAIMED lock_ttl_expired"
     elif [ -f "$LOCK_DIR/pid" ]; then
       LOCK_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo 0)
@@ -337,7 +349,7 @@ CALLER_PID=$(gstack_harness_pid "$PPID")
         # Stale lock — mv aside atomically (see reclaim note above), re-acquire
         mv "$LOCK_DIR" "$LOCK_DIR.reap.$$" 2>/dev/null || { log_entry "SKIP lock_contested"; exit 0; }
         rm -rf "$LOCK_DIR.reap.$$" 2>/dev/null
-        mkdir "$LOCK_DIR" 2>/dev/null || { log_entry "SKIP lock_contested"; exit 0; }
+        gstack_lock_take "$LOCK_DIR" pid "$MYPID" || { log_entry "SKIP lock_contested"; exit 0; }
       else
         # Live holder — or an empty/non-numeric pidfile inside the TTL
         # window (the -gt test fails on garbage, landing here by design).
@@ -345,18 +357,11 @@ CALLER_PID=$(gstack_harness_pid "$PPID")
         exit 0
       fi
     else
-      # Missing pidfile inside the TTL window: just-acquired (mkdir→echo race).
+      # Missing pidfile inside the TTL window: just-acquired (mkdir→pid race).
       log_entry "SKIP locked_no_pid"
       exit 0
     fi
   fi
-
-  # Write the HOLDER's PID for stale lock detection (see #2613 note above;
-  # macOS ships bash 3.2 with no BASHPID — the sh child's $PPID IS this
-  # subshell, so the fallback is exact there). MYPID is captured once at
-  # write time so the trap below can prove ownership before removing.
-  MYPID="${BASHPID:-$(sh -c 'echo $PPID')}"
-  echo "$MYPID" > "$LOCK_DIR/pid" 2>/dev/null
 
   # In-flight heartbeat: the step-boundary touches below only fire AFTER the
   # pull / setup return, so a legitimately-slow step (cold clone, huge setup)
@@ -500,7 +505,7 @@ CALLER_PID=$(gstack_harness_pid "$PPID")
           log_entry "AUTOSTASH_CONFLICT_RECOVERED tree_reset=1 kept_stash=${4##*/} kept_ref=$4 $5"
           rescue_note "$4" "${5#unmerged=}" ;;
         0:*) ;;
-        3:*) HELD=$FF_OUT PULL_EXIT=0 ;;
+        3:*|6:*) HELD=$FF_OUT PULL_EXIT=0 ;;
         75:*) log_entry "SKIP ff_busy $(ff_flatten "$FF_OUT" 200)"; rm -f "$PULL_ERR_FILE" 2>/dev/null; exit 0 ;;
         *) printf '%s\n' "${FF_OUT:-bin/gstack-ff-update exited $PULL_EXIT}" > "${PULL_ERR_FILE:-/dev/null}" ;;
       esac

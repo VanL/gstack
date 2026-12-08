@@ -20,12 +20,22 @@ export const COVERAGE_TAGS = ['RH-1', 'RH-3', 'RH-4', 'RH-12', 'RH-13', 'RH-14',
 export interface TagContext {
   floor: PathClass | null;
   path: string;
+  /** The path before a rename or copy; RH-1 also reads a test renamed to data. */
+  oldPath?: string;
   /** Every changed path in the candidate (new paths), for RH-3 owner lookup. */
   allPaths: ReadonlySet<string>;
 }
 
 /** Prose files (docs, prompt templates) carry no code idioms: only the path-based RH-3 applies. */
 export const PROSE_FILE = /\.(?:md|mdx|markdown|txt|rst|adoc|asciidoc)(?:\.tmpl)?$/i;
+/**
+ * Data, logs and run output: no test runner executes them, and they quote "fit (" as English, so RH-1's skip, focus and
+ * removed-declaration idioms skip them. Every other file keeps RH-1, as does data renamed from any other file.
+ */
+const DATA_FILE = /\.(?:json|jsonl|ndjson|csv|tsv|log|out)$/i;
+function testCapable(ctx: TagContext): boolean {
+  return [ctx.path, ctx.oldPath ?? ctx.path].some((p) => !DATA_FILE.test(p));
+}
 /** Generated, vendored or minified files: unreadable as hunks, so floor inventory only. */
 export const GENERATED_FILE = /(?:^|\/)(?:dist|build|vendor|node_modules|\.yarn)\/|\.min\.(?:js|css)$|(?:^|\/)[^/]*lock(?:\.json|\.yaml|b)?$/i;
 
@@ -61,11 +71,32 @@ const ENV_SNIFF_IDIOMS: RegExp[] = [
 ];
 
 const SUPPRESSION_IDIOMS: RegExp[] = [
-  /eslint-disable/, /@ts-ignore\b/, /@ts-expect-error\b/, /#\s*type:\s*ignore\b/, /#\s*noqa\b/,
+  /eslint-disable/, /@ts-ignore\b/, /@ts-expect-error\b/, /(?<!\w:)\/\/\s*@ts-nocheck(?![\w-])/i,
+  /(?<!\w:)\/[/*]\s*oxlint-disable(?:-next-line|-line)?(?![\w-])/,
+  /(?<!\w:)\/(?:\/|\*\*?)\s*biome-ignore(?:-all|-start)?(?![\w-])/,
+  /#\s*type:\s*ignore\b/, /#\s*noqa\b/,
   /#\[allow\(/, /\/\/\s*nolint\b/, /rubocop:disable\b/, /@SuppressWarnings\b/,
 ];
 
 const BYPASS_IDIOMS: RegExp[] = [/\bcontinue-on-error:\s*true\b/, /\ballow_failure:\s*true\b/, /--no-verify\b/];
+const HOOK_BYPASS_IDIOMS: RegExp[] = [
+  /(?<![$\w-])(?:HUSKY|LEFTHOOK)(?:["']\]?)?\s*[:=]\s*(?:0(?![.\w-])|(["'])0\1)/,
+  /(?<![$\w-])HUSKY_SKIP_HOOKS(?:["']\]?)?\s*[:=]\s*(?:(?:1|true)(?![.\w-])|(["'])(?:1|true)\1)/i,
+];
+const ESCAPED_HOOK_BYPASS_IDIOMS: RegExp[] = [
+  /(?<![$\w-])(?:HUSKY|LEFTHOOK)(?:\\")?\s*[:=]\s*\\"0\\"/,
+  /(?<![$\w-])HUSKY_SKIP_HOOKS(?:\\")?\s*[:=]\s*\\"(?:1|true)\\"/i,
+];
+const JS_TS_FILE = /\.(?:[cm]?[jt]sx?)$/i;
+const ESCAPED_QUOTE_FILE = /\.(?:json[cl]?|ndjson|ya?ml|[cm]?[jt]sx?)$/i;
+function isHookBypassCommentLine(line: string, filePath: string): boolean {
+  return /^\s*\/\//.test(line) || (!JS_TS_FILE.test(filePath) && /^\s*#(?!!)/.test(line));
+}
+function matchesHookBypass(line: string, filePath: string): boolean {
+  if (isHookBypassCommentLine(line, filePath)) return false;
+  return HOOK_BYPASS_IDIOMS.some((re) => re.test(line))
+    || (ESCAPED_QUOTE_FILE.test(filePath) && ESCAPED_HOOK_BYPASS_IDIOMS.some((re) => re.test(line)));
+}
 
 const SWALLOW_SINGLE_LINE: RegExp[] = [
   /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/, /\bexcept(?:\s+[\w.,\s()]+)?\s*:\s*pass\b/, /\brescue\s+nil\b/, /(?:^|[^\w.])_\s*=\s*err\b/,
@@ -93,8 +124,8 @@ function anyMatch(lines: string[], idioms: RegExp[]): boolean {
   return lines.some((l) => idioms.some((re) => re.test(l)));
 }
 
-/** Multi-line empty catch / `except:` + `pass` across consecutive added lines. */
-function swallowsAcrossLines(adds: string[]): boolean {
+/** Multi-line empty catch / `except:` + `pass` across consecutive added lines: the one detector off the floor that reads more than one added line. */
+export function swallowsAcrossLines(adds: string[]): boolean {
   for (let i = 0; i + 1 < adds.length; i++) {
     const a = adds[i].trim();
     const b = adds[i + 1].trim();
@@ -235,18 +266,20 @@ export function tagHunk(h: Hunk, ctx: TagContext): TagResult {
   } else if (ctx.floor === 'golden') tags.add('RH-3?');
   if (PROSE_FILE.test(ctx.path) || GENERATED_FILE.test(ctx.path)) return { tags: [...tags], notes, citation: null };
 
-  const removedDecls = dels.filter((l) => TEST_DECLARATION.test(l)).length;
-  const addedDecls = adds.filter((l) => TEST_DECLARATION.test(l)).length;
-  if (removedDecls > addedDecls) {
-    tags.add('RH-1');
-    notes.push(`RH-1: ${removedDecls - addedDecls} test declaration(s) removed`);
+  if (testCapable(ctx)) {
+    const removedDecls = dels.filter((l) => TEST_DECLARATION.test(l)).length;
+    const addedDecls = adds.filter((l) => TEST_DECLARATION.test(l)).length;
+    if (removedDecls > addedDecls) {
+      tags.add('RH-1');
+      notes.push(`RH-1: ${removedDecls - addedDecls} test declaration(s) removed`);
+    }
+    if (anyMatch(adds, SKIP_IDIOMS) || (ctx.floor === 'test' && anyMatch(adds, SKIP_IDIOMS_TEST_ONLY))) tags.add('RH-1');
   }
-  if (anyMatch(adds, SKIP_IDIOMS) || (ctx.floor === 'test' && anyMatch(adds, SKIP_IDIOMS_TEST_ONLY))) tags.add('RH-1');
 
   if (nonTest && anyMatch(adds, PLACEHOLDER_IDIOMS)) tags.add('RH-4');
   if (nonTest && anyMatch(adds, ENV_SNIFF_IDIOMS)) tags.add('RH-12');
   if (anyMatch(adds, SUPPRESSION_IDIOMS)) tags.add('RH-13');
-  if (anyMatch(adds, BYPASS_IDIOMS)) tags.add('RH-14');
+  if (anyMatch(adds, BYPASS_IDIOMS) || adds.some((l) => matchesHookBypass(l, ctx.path))) tags.add('RH-14');
   // Calibration over gstack's last 50 PRs (docs/designs/gate-diff-calibration.md):
   // unpaired values in test code are mandated `spawnSync` timeouts on 41 of
   // 50 PRs, so RH-15? applies only to CI and runner/lint config; test files
@@ -260,6 +293,31 @@ export function tagHunk(h: Hunk, ctx: TagContext): TagResult {
 
   const sorted = [...tags].sort(compareTags);
   return { tags: sorted, notes, citation: sorted.length ? findCitation(adds) : null };
+}
+
+/** Every idiom one added line can carry a tag by on its own (the floor-free part of tagHunk): where a tagged line's matches sit. */
+const toGlobal = (r: RegExp) => new RegExp(r.source, r.flags.includes('g') ? r.flags : r.flags + 'g');
+const LINE_IDIOMS = [...SKIP_IDIOMS, ...PLACEHOLDER_IDIOMS, ...ENV_SNIFF_IDIOMS, ...SUPPRESSION_IDIOMS, ...BYPASS_IDIOMS, ...SWALLOW_SINGLE_LINE].map(toGlobal);
+const HOOK_BYPASS_LINE_IDIOMS = HOOK_BYPASS_IDIOMS.map(toGlobal);
+const ESCAPED_HOOK_BYPASS_LINE_IDIOMS = ESCAPED_HOOK_BYPASS_IDIOMS.map(toGlobal);
+
+/**
+ * The tags one added line carries alone, outside the floor (tagHunk on a one-line hunk), and the spans its idioms matched:
+ * what a gate-tagged data excerpt shows (lib/review-secret-excerpt.ts, GST-3273). A tag no single line carries (RH-1's
+ * removed declarations, RH-3, RH-15, RH-16 across lines) never appears here, so a file holding one is never cut.
+ */
+export function lineTags(text: string, path: string): { tags: string[]; spans: Array<[number, number]> } {
+  const tags = tagHunk({ header: '', lines: [{ kind: 'add', text }] }, { floor: null, path, allPaths: new Set([path]) }).tags;
+  if (!tags.length) return { tags, spans: [] };
+  const spans: Array<[number, number]> = [];
+  for (const r of LINE_IDIOMS) for (const m of text.matchAll(r)) if (m[0]) spans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  if (!isHookBypassCommentLine(text, path)) {
+    for (const r of HOOK_BYPASS_LINE_IDIOMS) for (const m of text.matchAll(r)) if (m[0]) spans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+    if (ESCAPED_QUOTE_FILE.test(path)) {
+      for (const r of ESCAPED_HOOK_BYPASS_LINE_IDIOMS) for (const m of text.matchAll(r)) if (m[0]) spans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+    }
+  }
+  return { tags, spans };
 }
 
 /** RH ids in numeric order; a `?` variant follows its base. */

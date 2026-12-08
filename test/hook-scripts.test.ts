@@ -11,20 +11,36 @@ usePrivateStateRoot();
 const CAREFUL_SCRIPT = path.join(ROOT, 'careful', 'bin', 'check-careful.sh');
 const FREEZE_SCRIPT = path.join(ROOT, 'freeze', 'bin', 'check-freeze.sh');
 
-function runHook(scriptPath: string, input: object, env?: Record<string, string>, cwd?: string): { exitCode: number; output: any; raw: string } {
+// A hook spawn's kill sits under the runner's 30s per-test timeout, not at 5s.
+// Windows Free Tests, 39 runs: every check-careful test p99.9 1.8s, max 3.3s
+// (n=8736), except the file's first hook spawn (p50 1.5s, max 3.0s passing),
+// which the old 5s kill cut down three times on 2026-10-29 and reported as
+// "exited 1". A killed or unspawnable hook now throws with its elapsed time.
+const HOOK_SPAWN_TIMEOUT_MS = 25_000;
+
+function spawnHook(scriptPath: string, rawInput: string, env?: Record<string, string>, cwd?: string): { exitCode: number; output: any; raw: string } {
+  const started = performance.now();
   const result = spawnSync('bash', [scriptPath], {
-    input: JSON.stringify(input),
+    input: rawInput,
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, ...env },
     cwd,
-    timeout: 5000,
+    timeout: HOOK_SPAWN_TIMEOUT_MS,
   });
+  if (result.error || result.signal) {
+    const elapsed = Math.round(performance.now() - started);
+    throw new Error(`${path.basename(scriptPath)} did not exit on its own: ${result.signal ?? result.error?.message} after ${elapsed}ms (kill at ${HOOK_SPAWN_TIMEOUT_MS}ms); stderr: ${result.stderr?.toString().trim() || '(empty)'}`);
+  }
   const raw = result.stdout.toString().trim();
   let output: any = {};
   try {
     output = JSON.parse(raw);
   } catch {}
   return { exitCode: result.status ?? 1, output, raw };
+}
+
+function runHook(scriptPath: string, input: object, env?: Record<string, string>, cwd?: string): { exitCode: number; output: any; raw: string } {
+  return spawnHook(scriptPath, JSON.stringify(input), env, cwd);
 }
 
 // Scratch git repo with a resolvable origin default branch — the HIGH-tier
@@ -45,19 +61,22 @@ function withGitRepo(defaultBranch: string, currentBranch: string, fn: (repoDir:
   }
 }
 
-function runHookRaw(scriptPath: string, rawInput: string, env?: Record<string, string>): { exitCode: number; output: any; raw: string } {
-  const result = spawnSync('bash', [scriptPath], {
-    input: rawInput,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
-    timeout: 5000,
+// Scratch repo with a tracked edit and an untracked file, so the
+// uncommitted-work checks (reset --hard, checkout -- paths, restore,
+// clean -f) see work they would discard.
+function withDirtyRepo(fn: (repoDir: string) => void) {
+  withGitRepo('main', 'feature', (repoDir) => {
+    fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v1\n');
+    gitArgvIn(repoDir, ['add', 'tracked.txt']);
+    gitArgvIn(repoDir, ['commit', '-q', '-m', 'tracked']);
+    fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'v2\n');
+    fs.writeFileSync(path.join(repoDir, 'untracked.txt'), 'new\n');
+    fn(repoDir);
   });
-  const raw = result.stdout.toString().trim();
-  let output: any = {};
-  try {
-    output = JSON.parse(raw);
-  } catch {}
-  return { exitCode: result.status ?? 1, output, raw };
+}
+
+function runHookRaw(scriptPath: string, rawInput: string, env?: Record<string, string>): { exitCode: number; output: any; raw: string } {
+  return spawnHook(scriptPath, rawInput, env);
 }
 
 function carefulInput(command: string) {
@@ -118,7 +137,7 @@ function withEmptyDir(fn: (dir: string) => void) {
 }
 
 describe('frontmatter hook command paths', () => {
-  test.each(['investigate/SKILL.md', 'careful/SKILL.md', 'freeze/SKILL.md', 'guard/SKILL.md'])(
+  test.each(['careful/SKILL.md', 'freeze/SKILL.md', 'guard/SKILL.md'])(
     '%s hook commands are $HOME-anchored, never CLAUDE_SKILL_DIR',
     (rel) => {
       const content = fs.readFileSync(path.join(ROOT, rel), 'utf-8');
@@ -153,7 +172,7 @@ describe('generated hook matchers cover PowerShell and NotebookEdit (#3067)', ()
     }
   });
 
-  test.each(['freeze/SKILL.md', 'guard/SKILL.md', 'investigate/SKILL.md'])('%s routes Edit, Write and NotebookEdit to check-freeze.sh', (rel) => {
+  test.each(['freeze/SKILL.md', 'guard/SKILL.md'])('%s routes Edit, Write and NotebookEdit to check-freeze.sh', (rel) => {
     for (const matcher of ['Edit', 'Write', 'NotebookEdit']) {
       const commands = hookCommandsFor(rel, matcher);
       expect(commands.length).toBe(1);
@@ -212,11 +231,11 @@ describe('check-careful.sh', () => {
     // The safe exception matches the COMPLETE command against an anchored
     // whitelist shape — anything else (chains, comments, substitution) falls
     // through to the destructive-pattern warning.
-    test('rm -rf /; rm -rf node_modules warns (semicolon chain, dangerous first)', () => {
+    test('rm -rf /; rm -rf node_modules denies (semicolon chain, dangerous first)', () => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('rm -rf /; rm -rf node_modules'));
       expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
+      expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('HIGH');
     });
 
     test('rm -rf /etc/data && rm -rf dist warns (&& chain, dangerous first)', () => {
@@ -276,7 +295,8 @@ describe('check-careful.sh', () => {
 
     // The old grep extractor stopped at the first escaped quote in the JSON
     // string, so any quoted argument truncated the command BEFORE the pattern
-    // checks ran — hiding everything after it. (#2426)
+    // checks ran — hiding everything after it. (#2426) A root delete in any
+    // command shape is now a deny (GEVA-560).
     test.each([
       'git commit -m "wip" && rm -rf /',
       'bash -c "rm -rf /"',
@@ -285,8 +305,8 @@ describe('check-careful.sh', () => {
     ])('a quoted argument cannot hide a later destructive command: %s', (command) => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command));
       expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
+      expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('HIGH');
     });
 
     // JSON-escaped newline (literal two-char \n surviving the grep extraction
@@ -298,15 +318,13 @@ describe('check-careful.sh', () => {
       expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
     });
 
-    // Deliberate false positive, pinned: a safe-prefix chain ending in a safe rm
-    // is indistinguishable from the dangerous-first exploit shape without real
-    // shell parsing, so warn-on-all-chains is the designed fail-closed direction.
-    // A future per-segment parser must consciously change this test.
-    test('cd app && rm -rf node_modules asks (fail-closed on chains, by design)', () => {
+    // The per-statement scan (GEVA-560) reads every rm in a chain on its own,
+    // so a chain whose only delete is a build artifact no longer asks, while a
+    // dangerous rm anywhere in the chain still does (the next test).
+    test('cd app && rm -rf node_modules allows (every rm in the chain is read on its own)', () => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('cd app && rm -rf node_modules'));
       expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
+      expect(output.hookSpecificOutput?.permissionDecision).toBeUndefined();
     });
 
     test.each([
@@ -320,13 +338,13 @@ describe('check-careful.sh', () => {
     ])('never lets a safe-looking target hide a destructive command: %s', (command) => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command));
       expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
+      expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('HIGH');
     });
   });
 
   test.each([
-    ['rm -rf node_modules\nrm -rf /', 'recursive delete'],
+    ['rm -rf node_modules\nrm -rf /var/data', 'recursive delete'],
     ['rm${IFS}-rf${IFS}/', 'obfuscation'],
     ['psql -c "DROP DATABASE production"', 'SQL DROP'],
     ['psql -c "TRUNCATE users"', 'SQL TRUNCATE'],
@@ -336,10 +354,12 @@ describe('check-careful.sh', () => {
     ['kubectl delete pod app', 'kubectl delete'],
     ['docker system prune', 'Docker'],
   ])('keeps %s visible before large multiline content', (command, reason) => {
-    const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(`${command}\n# ${'x'.repeat(100_000)}`));
-    expect(exitCode).toBe(0);
-    expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-    expect(output.hookSpecificOutput?.permissionDecisionReason).toContain(reason);
+    withDirtyRepo((repoDir) => {
+      const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(`${command}\n# ${'x'.repeat(100_000)}`), undefined, repoDir);
+      expect(exitCode).toBe(0);
+      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
+      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain(reason);
+    });
   });
 
   // --- Commit message false positives (#1060) ---
@@ -383,7 +403,7 @@ describe('check-careful.sh', () => {
     test('warns when rm follows a single-quoted message that embeds a double-quote', () => {
       const { exitCode, output } = runHook(
         CAREFUL_SCRIPT,
-        carefulInput(`git commit -m 'note -m "' && rm -rf build && echo '"'`),
+        carefulInput(`git commit -m 'note -m "' && rm -rf src && echo '"'`),
       );
       expect(exitCode).toBe(0);
       expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
@@ -395,7 +415,7 @@ describe('check-careful.sh', () => {
     test('warns when a commit message contains a command substitution with rm', () => {
       const { exitCode, output } = runHook(
         CAREFUL_SCRIPT,
-        carefulInput('git commit -m "$(rm -rf build)"'),
+        carefulInput('git commit -m "$(rm -rf src)"'),
       );
       expect(exitCode).toBe(0);
       expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
@@ -406,7 +426,7 @@ describe('check-careful.sh', () => {
     test('warns on force-push chained after git commit', () => {
       const { exitCode, output } = runHook(
         CAREFUL_SCRIPT,
-        carefulInput('git commit -m "x" && git push --force'),
+        carefulInput('git commit -m "x" && git push --force origin feature'),
       );
       expect(exitCode).toBe(0);
       expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
@@ -438,9 +458,9 @@ describe('check-careful.sh', () => {
     // per-line scanner joined lines (`-m xtruncate`) and restarted quote
     // state on every line, so a quoted line break could hide a real command.
     test.each([
-      ['git commit -m x\ntruncate -s 0 f', 'SQL TRUNCATE'],
-      ['git commit -m wip\nrm -rf build', 'recursive delete'],
-      ["git commit -m \"a\n-m 'x\" && rm -rf build && echo '", 'recursive delete'],
+      ["git commit -m x\npsql -c 'TRUNCATE t'", 'SQL TRUNCATE'],
+      ['git commit -m wip\nrm -rf src', 'recursive delete'],
+      ["git commit -m \"a\n-m 'x\" && rm -rf src && echo '", 'recursive delete'],
     ])('a command on the next line still asks: %j', (command, reason) => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command));
       expect(exitCode).toBe(0);
@@ -458,11 +478,11 @@ describe('check-careful.sh', () => {
     // command in the chain, a commit whose output is piped into a shell, and
     // an escaped quote inside the message all stay visible.
     test.each([
-      ["git commit -m a && ls | parallel -m 'rm -rf build'", 'recursive delete'],
-      ["git commit -m 'rm -rf build' | sh", 'recursive delete'],
-      ["echo git commit -m 'drop table users'", 'SQL DROP'],
-      ['git commit -m "a\\"b" && rm -rf build', 'recursive delete'],
-      ["git commit -m wip \\\n&& rm -rf build", 'recursive delete'],
+      ["git commit -m a && ls | parallel -m 'rm -rf src'", 'recursive delete'],
+      ["git commit -m 'rm -rf src' | sh", 'recursive delete'],
+      ["echo git commit -m 'rm -rf src'", 'recursive delete'],
+      ['git commit -m "a\\"b" && rm -rf src', 'recursive delete'],
+      ["git commit -m wip \\\n&& rm -rf src", 'recursive delete'],
     ])('text outside commit\'s own message still asks: %j', (command, reason) => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command));
       expect(exitCode).toBe(0);
@@ -497,12 +517,12 @@ describe('check-careful.sh', () => {
     });
 
     test.each([
-      [heredocMessage('docs: drop table notes') + ' && git push --force', 'force-push'],
-      [heredocMessage('drop table $(rm -rf build)', 'EOF'), 'recursive delete'],
-      [`git commit -m "$(echo " -m 'x" ; rm -rf build ; echo ')"`, 'recursive delete'],
-      ['git commit -m "\`rm -rf build\`"', 'recursive delete'],
-      ["git commit -F - <<'EOF'\ndocs: drop table notes\nEOF", 'SQL DROP'],
-      ["git commit -m $'drop table notes\\n'", 'SQL DROP'],
+      [heredocMessage('docs: drop table notes') + ' && git push --force origin feature', 'force-push'],
+      [heredocMessage('drop table $(rm -rf src)', 'EOF'), 'recursive delete'],
+      [`git commit -m "$(echo " -m 'x" ; rm -rf src ; echo ')"`, 'recursive delete'],
+      ['git commit -m "\`rm -rf src\`"', 'recursive delete'],
+      ["git commit -F - <<'EOF'\ndocs: rm -rf src\nEOF", 'recursive delete'],
+      ["git commit -m $'psql -c \"drop table notes\"\\n'", 'SQL DROP'],
     ])('other substitutions and heredocs stay unmasked: %j', (command, reason) => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command));
       expect(exitCode).toBe(0);
@@ -514,10 +534,10 @@ describe('check-careful.sh', () => {
     // a process substitution or a parameter expansion leaves it unmasked; a
     // redirection's & is not a separator, and a comment's quote is not a quote.
     test.each([
-      "git commit -m 'rm -rf build' 2>&1 | sh",
-      "(git commit -m 'rm -rf build') | sh",
-      "git commit -m 'rm -rf build' > >(sh)",
-      'git commit -m "${MSG:-rm -rf build}"',
+      "git commit -m 'rm -rf src' 2>&1 | sh",
+      "(git commit -m 'rm -rf src') | sh",
+      "git commit -m 'rm -rf src' > >(sh)",
+      'git commit -m "${MSG:-rm -rf src}"',
     ])('a message that can reach a shell stays unmasked: %j', (command) => {
       const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command));
       expect(exitCode).toBe(0);
@@ -541,10 +561,10 @@ describe('check-careful.sh', () => {
         for (const file of ['check-careful.sh', 'hook-extract.sh']) {
           fs.copyFileSync(path.join(path.dirname(CAREFUL_SCRIPT), file), path.join(dir, file));
         }
-        const { exitCode, output } = runHook(path.join(dir, 'check-careful.sh'), carefulInput('git commit -m "drop table notes"'));
+        const { exitCode, output } = runHook(path.join(dir, 'check-careful.sh'), carefulInput('git commit -m "rm -rf src"'));
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-        expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('SQL DROP');
+        expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
@@ -644,13 +664,13 @@ describe('check-careful.sh', () => {
   // --- Git destructive commands ---
 
   describe('git destructive commands', () => {
-    // Force-push to a NON-default branch is MEDIUM (ask). Force-push to the
-    // default branch is HIGH (deny) — covered in the HIGH tier describe. The
-    // fixture repo pins the default branch so the split is deterministic
-    // regardless of the host repo's origin/HEAD.
+    // Force-push to a NON-default branch is MEDIUM (ask). Force-push to main,
+    // master or the default branch is HIGH (deny) — covered in the HIGH tier
+    // describe. The fixture repo pins the default branch so the split is
+    // deterministic regardless of the host repo's origin/HEAD.
     test('git push --force warns with force-push (non-default target)', () => {
       withGitRepo('trunk', 'trunk', (repoDir) => {
-        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git push --force origin main'), undefined, repoDir);
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git push --force origin release'), undefined, repoDir);
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
         expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('force-push');
@@ -659,7 +679,7 @@ describe('check-careful.sh', () => {
 
     test('git push -f warns (non-default target)', () => {
       withGitRepo('trunk', 'trunk', (repoDir) => {
-        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git push -f origin main'), undefined, repoDir);
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git push -f origin release'), undefined, repoDir);
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
         expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('force-push');
@@ -667,24 +687,30 @@ describe('check-careful.sh', () => {
     });
 
     test('git reset --hard warns with uncommitted', () => {
-      const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git reset --hard HEAD~3'));
-      expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('uncommitted');
+      withDirtyRepo((repoDir) => {
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git reset --hard HEAD~3'), undefined, repoDir);
+        expect(exitCode).toBe(0);
+        expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
+        expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('uncommitted');
+      });
     });
 
     test('git checkout . warns', () => {
-      const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git checkout .'));
-      expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('uncommitted');
+      withDirtyRepo((repoDir) => {
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git checkout .'), undefined, repoDir);
+        expect(exitCode).toBe(0);
+        expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
+        expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('uncommitted');
+      });
     });
 
     test('git restore . warns', () => {
-      const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git restore .'));
-      expect(exitCode).toBe(0);
-      expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
-      expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('uncommitted');
+      withDirtyRepo((repoDir) => {
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('git restore .'), undefined, repoDir);
+        expect(exitCode).toBe(0);
+        expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
+        expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('uncommitted');
+      });
     });
   });
 
@@ -762,7 +788,7 @@ describe('check-careful.sh', () => {
       // grep works line-by-line, so it cannot match "command"..."value" across lines.
       // This forces CMD to be empty, triggering the Python fallback which handles
       // the full JSON correctly.
-      const rawJson = '{"tool_input":{"command":\n"rm -rf /tmp/important"}}';
+      const rawJson = '{"tool_input":{"command":\n"rm -rf /var/important"}}';
       const { exitCode, output } = runHookRaw(CAREFUL_SCRIPT, rawJson);
       expect(exitCode).toBe(0);
       expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
@@ -828,11 +854,11 @@ describe('check-careful.sh', () => {
       });
     });
 
-    test('compound force-push falls through to ask, never deny (cannot resolve cwd)', () => {
+    test('compound force-push to main denies too (GEVA-560 decision A: any command shape)', () => {
       withGitRepo('main', 'main', (repoDir) => {
         const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('cd elsewhere && git push --force origin main'), undefined, repoDir);
         expect(exitCode).toBe(0);
-        expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
+        expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
       });
     });
 
@@ -937,8 +963,8 @@ describe('check-careful.sh', () => {
     }
 
     test('a project pattern adds an ask rule', () => {
-      withPatternFile('# infra safety\nterraform\\s+destroy\n', (gstackHome) => {
-        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('terraform destroy -auto-approve'), { GSTACK_HOME: gstackHome });
+      withPatternFile('# infra safety\nflyway\\s+clean\n', (gstackHome) => {
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('flyway clean -url=jdbc:x'), { GSTACK_HOME: gstackHome });
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
         expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('Project rule');
@@ -946,9 +972,9 @@ describe('check-careful.sh', () => {
     });
 
     test('a project pattern matches before large multiline content', () => {
-      withPatternFile('terraform\\s+destroy\n', (gstackHome) => {
+      withPatternFile('flyway\\s+clean\n', (gstackHome) => {
         const { exitCode, output } = runHook(CAREFUL_SCRIPT,
-          carefulInput(`terraform destroy\n# ${'x'.repeat(100_000)}`), { GSTACK_HOME: gstackHome });
+          carefulInput(`flyway clean\n# ${'x'.repeat(100_000)}`), { GSTACK_HOME: gstackHome });
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
         expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('Project rule');
@@ -965,8 +991,8 @@ describe('check-careful.sh', () => {
     });
 
     test('an invalid regex line is skipped without breaking the hook', () => {
-      withPatternFile('([unclosed\nterraform\\s+destroy\n', (gstackHome) => {
-        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('terraform destroy'), { GSTACK_HOME: gstackHome });
+      withPatternFile('([unclosed\nflyway\\s+clean\n', (gstackHome) => {
+        const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('flyway clean'), { GSTACK_HOME: gstackHome });
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
         expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('Project rule');
@@ -984,9 +1010,9 @@ describe('check-careful.sh', () => {
       fs.writeFileSync(path.join(carefulBin, 'hook-extract.sh'), helper.slice(0, start) + helper.slice(end));
       const fakeHome = path.join(base, 'home');
       fs.mkdirSync(path.join(fakeHome, '.gstack'), { recursive: true });
-      fs.writeFileSync(path.join(fakeHome, '.gstack', 'careful-patterns.txt'), 'terraform\\s+destroy\n');
+      fs.writeFileSync(path.join(fakeHome, '.gstack', 'careful-patterns.txt'), 'flyway\\s+clean\n');
       try {
-        const { exitCode, output } = runHook(path.join(carefulBin, 'check-careful.sh'), carefulInput('terraform destroy'), { HOME: fakeHome, GSTACK_HOME: '' });
+        const { exitCode, output } = runHook(path.join(carefulBin, 'check-careful.sh'), carefulInput('flyway clean'), { HOME: fakeHome, GSTACK_HOME: '' });
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
         expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('Project rule');
@@ -996,9 +1022,9 @@ describe('check-careful.sh', () => {
     });
 
     test('plugin install: patterns under CLAUDE_PLUGIN_DATA load when CLAUDE_PLUGIN_ROOT names gstack (same root the writer uses)', () => {
-      withPatternFile('terraform\\s+destroy\n', (pluginData) => {
+      withPatternFile('flyway\\s+clean\n', (pluginData) => {
         withEmptyDir((fakeHome) => {
-          const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('terraform destroy'),
+          const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('flyway clean'),
             { HOME: fakeHome, GSTACK_HOME: '', CLAUDE_PLUGIN_DATA: pluginData, CLAUDE_PLUGIN_ROOT: '/plugins/gstack' });
           expect(exitCode).toBe(0);
           expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
@@ -1008,9 +1034,9 @@ describe('check-careful.sh', () => {
     });
 
     test('GSTACK_HOME outranks CLAUDE_PLUGIN_DATA for careful patterns, exactly as for the freeze file', () => {
-      withPatternFile('terraform\\s+destroy\n', (gstackHome) => {
+      withPatternFile('flyway\\s+clean\n', (gstackHome) => {
         withEmptyDir((pluginData) => {
-          const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('terraform destroy'),
+          const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('flyway clean'),
             { GSTACK_HOME: gstackHome, CLAUDE_PLUGIN_DATA: pluginData, CLAUDE_PLUGIN_ROOT: '/plugins/gstack' });
           expect(exitCode).toBe(0);
           expect(output.hookSpecificOutput?.permissionDecision).toBe('ask');
@@ -1020,7 +1046,7 @@ describe('check-careful.sh', () => {
     });
 
     test('safe commands still allow with a pattern file present', () => {
-      withPatternFile('terraform\\s+destroy\n', (gstackHome) => {
+      withPatternFile('flyway\\s+clean\n', (gstackHome) => {
         const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput('ls -la'), { GSTACK_HOME: gstackHome });
         expect(exitCode).toBe(0);
         expect(output.hookSpecificOutput?.permissionDecision).toBeUndefined();
@@ -1189,9 +1215,9 @@ describe('check-careful.sh PowerShell and cmd coverage (#3067)', () => {
       ['echo hi; rm -rf ~'],
       ['echo $(rm -rf /)'],
       ['git commit -m "$(rm -rf ~)"'],
-    ])('%s asks', (cmd) => {
-      expect(carefulDecision(bashInput(cmd)).decision).toBe('ask');
-      expect(carefulDecision(carefulInput(cmd)).decision).toBe('ask');
+    ])('%s is caught (a root delete denies in any command shape)', (cmd) => {
+      expect(carefulDecision(bashInput(cmd)).decision).toBe('deny');
+      expect(carefulDecision(carefulInput(cmd)).decision).toBe('deny');
     });
   });
 
@@ -1245,6 +1271,151 @@ describe('check-careful.sh PowerShell and cmd coverage (#3067)', () => {
 // ============================================================
 // check-freeze.sh tests
 // ============================================================
+// The freeze fix (#3623) made the shared extractor keep trailing newlines and
+// map lone surrogates on PATH fields only; a command must come out exactly as
+// before, on both extractor branches.
+// #4827: deletes inside another worktree of the session's own repository. The
+// fixture lives outside /tmp, which the check already treats as scratch, so
+// every ask below is the check's real decision. POSIX symlinks and paths.
+describe.skipIf(process.platform === 'win32')('check-careful.sh sibling git worktrees (#4827)', () => {
+  const real = (p: string) => fs.realpathSync(p);
+  const scratchTmp = /^\/(private\/)?(tmp|var\/tmp)(\/|$)/.test(real(os.tmpdir()));
+  function withWorktrees(fn: (b: string) => void) {
+    const b = real(fs.mkdtempSync(path.join(scratchTmp ? os.homedir() : os.tmpdir(), '.gstack-careful-wt-')));
+    try {
+      const git = (cwd: string, args: string[]) => {
+        const r = gitArgvIn(cwd, args, 10_000);
+        if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+      };
+      for (const d of ['app/src', 'other/src', 'outside', 'plain']) fs.mkdirSync(path.join(b, d), { recursive: true });
+      fs.writeFileSync(path.join(b, 'app', 'src', 'a.txt'), 'a\n');
+      fs.writeFileSync(path.join(b, 'other', 'src', 'a.txt'), 'a\n');
+      fs.writeFileSync(path.join(b, 'outside', 'secret'), 's\n');
+      for (const repo of ['app', 'other']) {
+        git(path.join(b, repo), ['init', '-q', '-b', 'main']);
+        git(path.join(b, repo), ['add', '.']);
+        git(path.join(b, repo), ['commit', '-q', '-m', 'init']);
+      }
+      git(path.join(b, 'app'), ['worktree', 'add', '-q', path.join(b, 'app-192'), '-b', 'feat']);
+      git(path.join(b, 'app'), ['worktree', 'add', '-q', path.join(b, 'app', '.claude', 'worktrees', 'x'), '-b', 'nested']);
+      git(path.join(b, 'app'), ['worktree', 'add', '-q', path.join(b, 'gone'), '-b', 'gone']);
+      fs.rmSync(path.join(b, 'gone'), { recursive: true, force: true });
+      fs.mkdirSync(path.join(b, 'gone', 'src'), { recursive: true });
+      git(path.join(b, 'app'), ['worktree', 'prune']);
+      fs.symlinkSync(path.join(b, 'outside'), path.join(b, 'app-192', 'escape'));
+      fs.symlinkSync(path.join(b, 'outside', 'secret'), path.join(b, 'app-192', 'link-file'));
+      fn(b);
+    } finally {
+      fs.rmSync(b, { recursive: true, force: true });
+    }
+  }
+  const decide = (b: string, cwd: string, command: string, env: Record<string, string> = {}) => {
+    const { exitCode, output } = runHook(CAREFUL_SCRIPT, carefulInput(command.replaceAll('B/', `${b}/`)), env, path.join(b, cwd));
+    expect(exitCode).toBe(0);
+    return output.hookSpecificOutput?.permissionDecision ?? 'allow';
+  };
+
+  test('a file delete inside a sibling worktree, either way round or from a nested worktree, is allowed', () => {
+    withWorktrees((b) => {
+      for (const [cwd, command] of [
+        ['app', 'rm B/app-192/src/a.txt'],
+        ['app', 'rm -f B/app-192/src/debug.spec.ts'],
+        ['app', 'rm -fv --interactive=never -- B/app-192/src/a.txt'],
+        ['app', 'unlink B/app-192/src/a.txt'],
+        ['app', 'rm B/app-192/src/a.txt && rm -f B/app-192/src/b.txt; unlink B/app-192/src/c.txt'],
+        ['app-192', 'rm B/app/src/a.txt'],
+        ['app/.claude/worktrees/x', 'rm -f B/app/src/a.txt'],
+        ['app-192', 'rm B/app/.claude/worktrees/x/src/a.txt'],
+      ]) {
+        expect([command, decide(b, cwd, command)]).toEqual([command, 'allow']);
+      }
+    });
+  }, 30_000);
+
+  test('roots, .git, the git folder, .., symlinks, globs, recursive deletes, find, rsync, shred and commands that run anything else still ask', () => {
+    withWorktrees((b) => {
+      for (const [cwd, command] of [
+        ['app', 'rm -f B/app-192'],
+        ['app', 'rm -f B/app-192/'],
+        ['app', 'rm -rf B/app-192/src'],
+        ['app', 'rm --rec B/app-192/src'],
+        ['app', 'rm --r -f B/app-192/src'],
+        ['app', 'rm --recurs B/app-192/src'],
+        ['app', 'rm -fx B/app-192/src/a.txt'],
+        ['app', 'rm --no-preserve-root B/app-192/src/a.txt'],
+        ['app', 'find B/app-192 -delete'],
+        ['app', 'rsync -a --delete ./src/ B/app-192'],
+        ['app-192', 'rm -f B/app'],
+        ['app-192', 'rm -f B/app/.claude/worktrees/x'],
+        ['app-192', 'find B/app/.claude -delete'],
+        ['app/.claude/worktrees/x', 'rm -f B/app/.claude'],
+        ['app', 'rm B/app-192/.git'],
+        ['app', 'rm B/app-192/.GIT'],
+        ['app-192', 'rm B/app/.git/config'],
+        ['app-192', 'rm -f B/app/.git/worktrees/app-192/HEAD'],
+        ['app', 'rm B/app-192/src/../../outside/secret'],
+        ['app', 'rm B/app-192/escape/secret'],
+        ['app', 'rm B/app-192/link-file'],
+        ['app', 'shred -u B/app-192/escape/secret'],
+        ['app', 'rm B/app-192/src/*.txt'],
+        ['app', 'rm -f B/app-192/.g*'],
+        ['app', 'rm $W/src/a.txt'],
+        ['app', 'git worktree remove --force B/app-192'],
+        ['app', 'find B/app-192/src -name "*.log" -delete'],
+        ['app', 'find -L B/app-192/src -delete'],
+        ['app', 'find B/app-192/src -exec rm {} +'],
+        ['app', 'rsync -a --delete ./src/ B/app-192/src/'],
+        ['app', 'shred -u B/app-192/src/a.txt'],
+        ['app', 'sudo rm B/app-192/src/a.txt'],
+        ['app', 'echo done && rm B/app-192/src/a.txt'],
+        ['app', 'mv B/app-192/src B/app-192/old && ln -s ~ B/app-192/src && rm B/app-192/src/.bashrc'],
+        ['app', 'rm B/app-192/src/a.txt; ln -s ~ B/app-192/d; rm B/app-192/d/.bashrc'],
+        ['app', 'rm B/app-192/d/.bashrc & mv B/app-192/d B/app-192/e'],
+        ['app', 'rm -f B/app-192/src/a.txt | cat'],
+      ]) {
+        expect([command, decide(b, cwd, command)]).toEqual([command, 'ask']);
+      }
+    });
+  }, 30_000);
+
+  test('another repository, a pruned worktree, a non-git folder, GIT_DIR, a home-folder repository and a worktree that is a personal folder grant nothing', () => {
+    withWorktrees((b) => {
+      expect(decide(b, 'app', 'rm B/other/src/a.txt')).toBe('ask');
+      expect(decide(b, 'other', 'rm B/app-192/src/a.txt')).toBe('ask');
+      expect(decide(b, 'app', 'rm B/gone/src/a.txt')).toBe('ask');
+      expect(decide(b, 'plain', 'rm B/app-192/src/a.txt')).toBe('ask');
+      expect(decide(b, 'plain', 'rm B/app-192/src/a.txt', { GIT_DIR: path.join(b, 'app', '.git') })).toBe('ask');
+      expect(decide(b, 'app/src', 'rm B/app-192/src/a.txt', { HOME: path.join(b, 'app') })).toBe('ask');
+      for (const dir of ['Documents', '.ssh']) {
+        const r = gitArgvIn(path.join(b, 'app'), ['worktree', 'add', '-q', path.join(b, dir), '-b', `wt-${dir}`], 10_000);
+        expect(r.status).toBe(0);
+        expect(decide(b, 'app', `rm B/${dir}/src/a.txt`, { HOME: b })).toBe('ask');
+      }
+      expect(decide(b, 'app', 'rm B/app-192/src/a.txt', { HOME: b })).toBe('allow');
+    });
+  }, 30_000);
+});
+
+describe('shared extractor keeps /careful command values unchanged (#3623)', () => {
+  test.skipIf(process.platform === 'win32').each(['python3', 'node'])('with %s failing, a command still drops trailing newlines and nothing else', (broken) => {
+    const shim = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-extract-shim-'));
+    try {
+      fs.writeFileSync(path.join(shim, broken), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const env = { ...process.env, PATH: shim + path.delimiter + (process.env.PATH ?? '') };
+      const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'rm -rf /var/data  \n# note\n\n\n' } });
+      const r = spawnSync('bash', ['-c', '. "$1" && gstack_hook_extract_tool "$2" command && printf "%s|%s|%s" "$GSTACK_HOOK_TOOL" "$GSTACK_HOOK_FIELD" "$GSTACK_HOOK_VALUE"', 'x', HOOK_EXTRACT, payload], { env, encoding: 'utf-8', timeout: 5000 });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('Bash|command|rm -rf /var/data  \n# note');
+
+      const hook = runHook(CAREFUL_SCRIPT, carefulInput('rm -rf /var/data\n\n'), { PATH: env.PATH });
+      expect(hook.output.hookSpecificOutput?.permissionDecision).toBe('ask');
+      expect(hook.output.hookSpecificOutput?.permissionDecisionReason).toContain('recursive delete');
+    } finally {
+      fs.rmSync(shim, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('check-freeze.sh', () => {
 
   describe('edits inside freeze boundary', () => {
@@ -1464,6 +1635,351 @@ describe('check-freeze.sh', () => {
       } finally {
         fs.rmSync(base, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('boundary escape shapes (#3623)', () => {
+    // The old resolver canonicalized only an EXISTING parent directory and
+    // otherwise compared the raw string, so any path through a directory that
+    // did not exist yet kept its literal in-boundary prefix: '..' segments and
+    // symlinks in it were never applied. Each case names the escape shape.
+    function decide(boundary: string, filePath: string, home: string, cwd?: string): string {
+      let decision = '';
+      withFreezeDir(boundary + '/', (stateDir) => {
+        const r = runHook(FREEZE_SCRIPT, freezeInput(filePath), freezeEnv(stateDir, { HOME: home }), cwd);
+        expect(r.exitCode).toBe(0);
+        decision = r.output.hookSpecificOutput?.permissionDecision ?? (r.raw === '{}' ? 'allow' : r.raw);
+      });
+      return decision;
+    }
+
+    function withTree(fn: (t: { base: string; home: string; src: string; outside: string }) => void) {
+      const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-freeze-esc-')));
+      const home = path.join(base, 'home');
+      const src = path.join(home, 'proj', 'src');
+      const outside = path.join(base, 'outside');
+      fs.mkdirSync(src, { recursive: true });
+      fs.mkdirSync(outside, { recursive: true });
+      try {
+        fn({ base, home, src, outside });
+      } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+      }
+    }
+
+    test('dotdot through a missing directory, a trailing dotdot, tilde and cwd-relative paths are resolved before the check', () => {
+      withTree(({ base, home, src }) => {
+        expect(decide(src, src + '/../../../outside/new-dir/x.ts', home, base)).toBe('deny');
+        expect(decide(src, src + '/..', home, base)).toBe('deny');
+        expect(decide(src, '~/.zshrc', home, src)).toBe('deny');
+        expect(decide(src, '../../new-dir/x.ts', home, src)).toBe('deny');
+
+        expect(decide(src, src + '/new-dir/x.ts', home, base)).toBe('allow');
+        expect(decide(src, src + '/a/../b/x.ts', home, base)).toBe('allow');
+        expect(decide(src, '~/proj/src/x.ts', home, base)).toBe('allow');
+        expect(decide(src, 'new-dir/x.ts', home, src)).toBe('allow');
+      });
+    });
+
+    // A per-line sed squeezed slashes, so a newline split '..' off the next
+    // name ('<b>/../\nfoo.ts' read as inside, landed in the parent), and the
+    // extractor dropped a trailing one ('<b>\n' is a sibling of the boundary).
+    // No real file name holds a line break, so any path with one denies.
+    test('a line break in the path denies instead of hiding a dotdot or a sibling', () => {
+      withTree(({ base, home, src }) => {
+        expect(decide(src, src + '/../\nfoo.ts', home, base)).toBe('deny');
+        expect(decide(src, src + '/../\n/x.ts', home, base)).toBe('deny');
+        expect(decide(src, src + '\n', home, base)).toBe('deny');
+        expect(decide(src, src + '/new\r/x.ts', home, base)).toBe('deny');
+      });
+    });
+
+    // The walk is quadratic in path length, and a PreToolUse hook that times
+    // out does not block the edit; an over-long path must deny fast.
+    test('a path longer than PATH_MAX denies quickly instead of stalling the hook', () => {
+      withTree(({ base, home, src }) => {
+        const started = Date.now();
+        expect(decide(src, src + '/a/..'.repeat(20000) + '/../outside/x.ts', home, base)).toBe('deny');
+        expect(Date.now() - started).toBeLessThan(4000);
+        expect(decide(src, src + '/a/..'.repeat(500) + '/x.ts', home, base)).toBe('allow');
+      });
+    });
+
+    // Link targets re-expand the walk, so their total is bounded too: a chain
+    // of padded links must deny fast instead of running for minutes.
+    test.skipIf(process.platform === 'win32')('a symlink chain whose targets add up past 8192 characters denies quickly', () => {
+      withTree(({ base, home, src, outside }) => {
+        // Each target pads with 'name/..' pairs (few components, so the walk
+        // itself stays cheap) to about 3,800 characters; three hops pass 8192.
+        const pad = ('n'.repeat(250) + '/../').repeat(15);
+        fs.symlinkSync(pad + path.relative(src, outside), path.join(src, 'p3'));
+        fs.symlinkSync(pad + 'p3', path.join(src, 'p2'));
+        fs.symlinkSync(pad + 'p2', path.join(src, 'p1'));
+        const started = Date.now();
+        expect(decide(src, src + '/p1/x.ts', home, base)).toBe('deny');
+        expect(Date.now() - started).toBeLessThan(4000);
+      });
+    });
+
+    test('Windows separators: a C:\\ dotdot escape through a missing directory denies, a new C:\\ subdirectory allows', () => {
+      withTree(({ base, home }) => {
+        expect(decide('C:\\dev\\proj\\src', 'C:\\dev\\proj\\src\\..\\..\\other\\new\\x.ts', home, base)).toBe('deny');
+        expect(decide('C:\\dev\\proj\\src', 'C:/dev/proj/src/../../other/new/x.ts', home, base)).toBe('deny');
+        expect(decide('C:\\dev\\proj\\src', 'C:\\dev\\proj\\src\\new\\x.ts', home, base)).toBe('allow');
+      });
+    });
+
+    // Windows never climbs above X:\ or \\server\share: 'C:\..\c\dev' is
+    // C:\c\dev. A walker that popped the root would read it as C:\dev.
+    test('dotdot stops at a drive root and a UNC share root', () => {
+      withTree(({ base, home }) => {
+        expect(decide('C:\\dev\\proj\\src', 'C:\\..\\c\\dev\\proj\\src\\x.ts', home, base)).toBe('deny');
+        expect(decide('\\\\server.invalid\\share\\proj', '\\\\server.invalid\\share\\..\\..\\server.invalid\\share\\proj\\x.ts', home, base)).toBe('deny');
+        expect(decide('\\\\server.invalid\\share\\proj', '\\\\server.invalid\\share\\proj\\new\\x.ts', home, base)).toBe('allow');
+      });
+    });
+
+    // Windows bash rules, run on any platform by setting OSTYPE before the
+    // hook loads its helpers.
+    function decideOnWindowsBash(boundary: string, filePath: string, home: string, cwd: string): string {
+      let decision = '';
+      withFreezeDir(boundary + '/', (stateDir) => {
+        const r = spawnSync('bash', ['-c', 'OSTYPE=msys; . "$0"', FREEZE_SCRIPT], {
+          input: JSON.stringify(freezeInput(filePath)),
+          env: { ...process.env, ...freezeEnv(stateDir, { HOME: home }) },
+          cwd,
+          timeout: 5000,
+        });
+        expect(r.status).toBe(0);
+        const raw = r.stdout.toString().trim();
+        decision = raw === '{}' ? 'allow' : (JSON.parse(raw).hookSpecificOutput?.permissionDecision ?? raw);
+      });
+      return decision;
+    }
+
+    test('Windows bash: drive-relative paths and names Windows trims are denied, fail closed', () => {
+      withTree(({ base, home, src }) => {
+        expect(decideOnWindowsBash(src, 'C:..\\..\\x.ts', home, src)).toBe('deny');
+        expect(decideOnWindowsBash(src, 'C:x.ts', home, src)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', 'C:\\dev\\proj\\src\\.. \\x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', 'C:\\dev\\proj\\src\\...\\x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', '\\c\\dev\\proj\\src\\x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', '\\\\\\c\\..\\c\\dev\\proj\\src\\x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('\\\\server.invalid\\share\\proj', '\\\\server.invalid\\..\\share\\proj\\x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', '\\\\.\\C:\\dev\\proj\\src\\x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', '///c/dev/proj/src/x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', '\\\\/c/dev/proj/src/x.ts', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\', 'C:', home, base)).toBe('deny');
+        expect(decideOnWindowsBash('C:\\dev\\proj\\src', 'C:\\dev\\proj\\src\\new\\x.ts', home, base)).toBe('allow');
+      });
+    });
+
+    // Windows reads a link target of '\\x' against the link's drive root and
+    // 'C:x' against drive C's own working directory; normalized as /x or C:/x,
+    // either read as inside while the write landed elsewhere.
+    test.skipIf(process.platform === 'win32')('Windows bash: a link target relative to a drive or its root denies, fail closed', () => {
+      withTree(({ home, src }) => {
+        fs.symlinkSync(src.split('/').join('\\'), path.join(src, 'rootrel'));
+        fs.symlinkSync('C:x', path.join(src, 'driverel'));
+        fs.symlinkSync('\\', path.join(src, 'bare'));
+        fs.mkdirSync(path.join(src, 'real'));
+        fs.symlinkSync(path.join(src, 'real'), path.join(src, 'fwd'));
+        expect(decideOnWindowsBash(src, src + '/rootrel/x.ts', home, src)).toBe('deny');
+        expect(decideOnWindowsBash(src, src + '/driverel/x.ts', home, src)).toBe('deny');
+        expect(decideOnWindowsBash(src, src + '/bare' + src + '/x.ts', home, src)).toBe('deny');
+        expect(decideOnWindowsBash(src, src + '/fwd/x.ts', home, src)).toBe('allow');
+      });
+    });
+
+    // Git Bash reaches one folder through several mounts (/tmp is %TEMP%, and
+    // HOME converts through them), so '~/x' and 'D:\\...\\x' can name one file
+    // in two spellings; the hook compares cygpath's drive spelling.
+    test.skipIf(process.platform === 'win32')('Windows bash: a folder reached through a Git Bash mount compares by its drive spelling', () => {
+      withTree(({ base, home, src, outside }) => {
+        const bin = path.join(base, 'bin');
+        fs.mkdirSync(bin);
+        const mnt = path.join(base, 'mnt');
+        fs.writeFileSync(path.join(bin, 'cygpath'), [
+          '#!/bin/bash',
+          'case "$2" in',
+          '  "$FAKE_MNT"/in/*) printf "%s\\n" "$FAKE_IN${2#"$FAKE_MNT"/in}" ;;',
+          '  "$FAKE_MNT"/out/*) printf "%s\\n" "$FAKE_OUT${2#"$FAKE_MNT"/out}" ;;',
+          '  *) printf "%s\\n" "$2" ;;',
+          'esac',
+          '',
+        ].join('\n'), { mode: 0o755 });
+        const decideWithCygpath = (filePath: string): string => {
+          let decision = '';
+          withFreezeDir(src + '/', (stateDir) => {
+            const r = spawnSync('bash', ['-c', 'OSTYPE=msys; . "$0"', FREEZE_SCRIPT], {
+              input: JSON.stringify(freezeInput(filePath)),
+              env: { ...process.env, ...freezeEnv(stateDir, { HOME: home }), PATH: bin + path.delimiter + (process.env.PATH ?? ''), FAKE_MNT: mnt, FAKE_IN: home, FAKE_OUT: outside },
+              cwd: base,
+              timeout: 5000,
+            });
+            expect(r.status).toBe(0);
+            const raw = r.stdout.toString().trim();
+            decision = raw === '{}' ? 'allow' : (JSON.parse(raw).hookSpecificOutput?.permissionDecision ?? raw);
+          });
+          return decision;
+        };
+        expect(decideWithCygpath(mnt + '/in/proj/src/x.ts')).toBe('allow');
+        expect(decideWithCygpath(mnt + '/out/proj/src/x.ts')).toBe('deny');
+        expect(decideWithCygpath(src + '/x.ts')).toBe('allow');
+      });
+    });
+
+    // Linux and macOS read a leading '//' as '/', so neither a '//' path nor a
+    // link to '//' may borrow a UNC boundary, and a link to '/' followed by
+    // '/' stays a plain absolute path.
+    test.skipIf(process.platform === 'win32')('POSIX: a double slash is the root, never a UNC prefix', () => {
+      withTree(({ base, home, src }) => {
+        fs.symlinkSync('//', path.join(base, 'dbl'));
+        fs.symlinkSync('/', path.join(base, 'root'));
+        const unc = '\\\\server.invalid\\share\\proj';
+        expect(decide(unc, base + '/dbl/server.invalid/share/proj/x.ts', home, base)).toBe('deny');
+        expect(decide(unc, '//server.invalid/share/proj/x.ts', home, base)).toBe('deny');
+        expect(decide(src, base + '/root/' + src + '/x.ts', home, base)).toBe('allow');
+        expect(decide(src, '/' + src + '/x.ts', home, base)).toBe('allow');
+      });
+    });
+
+    // On POSIX '\\' is a filename character, so a name that spells '..' with
+    // backslashes is one directory, not a way back into the boundary.
+    test.skipIf(process.platform === 'win32')('a POSIX backslash name that spells dotdot never counts as inside', () => {
+      withTree(({ base, home, src, outside }) => {
+        expect(decide(src, outside + '/..\\home\\proj\\src\\x.ts', home, base)).toBe('deny');
+      });
+    });
+
+    // On POSIX, '\\/...' is a relative name, not a UNC path, and a Windows-
+    // shaped path names no local file: neither may borrow Windows rules or
+    // local symlinks to read as inside while Node writes elsewhere.
+    test.skipIf(process.platform === 'win32')('POSIX: a backslash prefix never turns a relative escape into a UNC path inside the boundary', () => {
+      withTree(({ base, home, src }) => {
+        const bs = src.slice(1).split('/').join('\\');
+        expect(decide(src, '\\\\/' + bs + '\\a\\b\\c/../../../outside/x.ts', home, src)).toBe('deny');
+
+        fs.mkdirSync(path.join(base, 'real', 'bnd'), { recursive: true });
+        fs.symlinkSync(path.join(base, 'real'), path.join(base, 'alias'));
+        const aliasBnd = path.join(base, 'alias', 'bnd');
+        const abs = aliasBnd.slice(1).split('/').join('\\');
+        expect(decide(aliasBnd, '\\\\' + abs + '\\a\\b/../../outside/x.ts', home, path.join(base, 'real', 'bnd'))).toBe('deny');
+      });
+    });
+
+    // The host resolves a relative path against its physical cwd; a logical
+    // $PWD through a symlink names a different parent for '..'.
+    test.skipIf(process.platform === 'win32')('a relative path resolves against the physical working directory', () => {
+      withTree(({ base, home, src, outside }) => {
+        const work = path.join(outside, 'work');
+        fs.mkdirSync(work);
+        fs.mkdirSync(path.join(src, 'a', 'b'), { recursive: true });
+        fs.symlinkSync(work, path.join(src, 'work-link'));
+        fs.symlinkSync(path.join(src, 'a', 'b'), path.join(outside, 'hop'));
+        let decision = '';
+        withFreezeDir(src + '/', (stateDir) => {
+          const r = runHook(FREEZE_SCRIPT, freezeInput('../hop/../x.ts'), freezeEnv(stateDir, { HOME: home, PWD: path.join(src, 'work-link') }), work);
+          decision = r.output.hookSpecificOutput?.permissionDecision ?? (r.raw === '{}' ? 'allow' : r.raw);
+        });
+        expect(decision).toBe('deny');
+      });
+    });
+
+    // Python used to write a lone UTF-16 surrogate as WTF-8 bytes while Node
+    // writes U+FFFD, so the hook looked up a different name than the host
+    // followed.
+    test.skipIf(process.platform === 'win32')('a lone surrogate names the same file the host writes', () => {
+      withTree(({ base, home, src, outside }) => {
+        fs.symlinkSync(outside, path.join(src, 'a\uFFFD'));
+        expect(decide(src, src + '/a\ud800/x.ts', home, base)).toBe('deny');
+      });
+    });
+
+    // The extractor tries python3, then node; with both on PATH a broken
+    // python branch hides behind node, and CI never takes the node branch
+    // that Windows hosts with a python3 Store stub run. Pin each one alone.
+    test.skipIf(process.platform === 'win32').each(['python3', 'node'])('with %s failing, the other extractor branch still keeps a path trailing newline', (broken) => {
+      withTree(({ base, home, src }) => {
+        const shim = path.join(base, 'shim');
+        fs.mkdirSync(shim);
+        fs.writeFileSync(path.join(shim, broken), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+        const env = { PATH: shim + path.delimiter + (process.env.PATH ?? '') };
+        withFreezeDir(src + '/', (stateDir) => {
+          const trailing = runHook(FREEZE_SCRIPT, freezeInput(src + '\n'), freezeEnv(stateDir, { HOME: home, ...env }), base);
+          expect(trailing.output.hookSpecificOutput?.permissionDecision).toBe('deny');
+          expect(trailing.output.hookSpecificOutput?.permissionDecisionReason).toContain('line break');
+          const inside = runHook(FREEZE_SCRIPT, freezeInput(src + '/x.ts'), freezeEnv(stateDir, { HOME: home, ...env }), base);
+          expect(inside.raw).toBe('{}');
+        });
+      });
+    });
+
+    // Linux paths are case-sensitive: a case variant is another directory.
+    // macOS volumes usually fold case, where the same denial is a safe false
+    // deny that this test deliberately does not pin.
+    test.skipIf(process.platform !== 'linux')('a case variant of the boundary is outside it on a case-sensitive filesystem', () => {
+      withTree(({ base, home, src }) => {
+        expect(decide(src, base + '/HOME/proj/src/x.ts', home, base)).toBe('deny');
+      });
+    });
+
+    // Windows CI runners lack Developer Mode, so symlinkSync throws EPERM there.
+    test.skipIf(process.platform === 'win32')('symlinks at any depth are followed, even when the rest of the path does not exist', () => {
+      withTree(({ base, home, src, outside }) => {
+        fs.symlinkSync(outside, path.join(src, 'out-link'));
+        fs.symlinkSync('../../../outside', path.join(src, 'up-link'));
+        fs.symlinkSync(path.join(outside, 'not-yet'), path.join(src, 'dangle'));
+        fs.mkdirSync(path.join(src, 'sub'));
+        fs.symlinkSync(path.join(src, 'sub'), path.join(outside, 'in-link'));
+
+        expect(decide(src, src + '/out-link/new-dir/x.ts', home, base)).toBe('deny');
+        expect(decide(src, src + '/out-link/', home, base)).toBe('deny');
+        expect(decide(src, src + '/up-link/new-dir/x.ts', home, base)).toBe('deny');
+        expect(decide(src, src + '/dangle/x.ts', home, base)).toBe('deny');
+        // '..' after a symlink means the target's parent to the OS but the
+        // link's parent to a lexical normalizer; both readings must be inside.
+        expect(decide(src, src + '/out-link/../x.ts', home, base)).toBe('deny');
+        expect(decide(src, outside + '/in-link/../x.ts', home, base)).toBe('deny');
+
+        expect(decide(src, outside + '/in-link/new-dir/x.ts', home, base)).toBe('allow');
+
+        // On POSIX a link target is POSIX text: 'C:\..' + src is one file
+        // name beside the link, not drive C's parent.
+        fs.symlinkSync('C:\\..' + src, path.join(outside, 'drive-text'));
+        expect(decide(src, outside + '/drive-text/x.ts', home, base)).toBe('deny');
+        // A link whose target ends in a newline is a sibling, not the target.
+        fs.symlinkSync('../src\n', path.join(home, 'proj', 'nl-link'));
+        expect(decide(src, path.join(home, 'proj', 'nl-link', 'x.ts'), home, base)).toBe('deny');
+        fs.symlinkSync('/', path.join(src, 'root-link'));
+        expect(decide(src, src + '/root-link' + outside + '/x.ts', home, base)).toBe('deny');
+      });
+    });
+
+    test.skipIf(process.platform === 'win32')('a symlink that cannot be resolved (loop, chain over 40 hops) denies, fail closed', () => {
+      withTree(({ base, home, src }) => {
+        fs.symlinkSync(path.join(src, 'loop-b'), path.join(src, 'loop-a'));
+        fs.symlinkSync(path.join(src, 'loop-a'), path.join(src, 'loop-b'));
+        let prev = path.join(base, 'outside', 'not-yet');
+        for (let i = 1; i <= 45; i++) {
+          const link = path.join(src, `chain-${i}`);
+          fs.symlinkSync(prev, link);
+          prev = link;
+        }
+        expect(decide(src, src + '/loop-a/x.ts', home, base)).toBe('deny');
+        expect(decide(src, src + '/chain-45/new-dir/x.ts', home, base)).toBe('deny');
+      });
+    });
+
+    test.skipIf(process.platform === 'win32')('a boundary saved through a symlinked parent (macOS /tmp) allows a new subdirectory under either spelling', () => {
+      withTree(({ base, home }) => {
+        fs.mkdirSync(path.join(base, 'real', 'bnd'), { recursive: true });
+        fs.symlinkSync(path.join(base, 'real'), path.join(base, 'alias'));
+        const boundary = path.join(base, 'alias', 'bnd');
+        expect(decide(boundary, boundary + '/new-dir/x.ts', home, base)).toBe('allow');
+        expect(decide(boundary, path.join(base, 'real', 'bnd', 'new-dir', 'x.ts'), home, base)).toBe('allow');
+        expect(decide(boundary, path.join(base, 'real', 'x.ts'), home, base)).toBe('deny');
+      });
     });
   });
 });

@@ -24,8 +24,6 @@
  * choices) are intentionally OUT of this matrix; Layer 0 covers their format
  * spec, and a fixture can't fairly trigger their AUQ.
  *
- * CSO is intentionally absent: its private startup omits the shared AUQ block,
- * and its dedicated E2E grades evidence, reporting, and proof behavior.
  * Run a subset in the foreground with AUQ_MATRIX_ONLY="plan-eng-review,spec".
  */
 import { test } from 'bun:test';
@@ -70,11 +68,6 @@ interface MatrixSkill {
 }
 
 const MATRIX: MatrixSkill[] = [
-  {
-    skill: 'plan-eng-review',
-    fixtures: { 'plan.md': FLAWED_PLAN },
-    scenario: 'Read plan.md — that is the plan to review. It is a standalone plan document, not a codebase. Walk the review until the first AskUserQuestion (a per-issue finding or a scope decision).',
-  },
   {
     skill: 'plan-design-review',
     fixtures: { 'plan.md': FLAWED_PLAN + '\n## UI\nA new pricing page with a comparison table, plan cards, and an upgrade modal.\n' },

@@ -38,14 +38,15 @@ cause, the held files and the fix.
 
 | State | Trigger | Attention line (after `ARTIFACTS_SYNC: attention: `) | Fix |
 |---|---|---|---|
-| `held` | The secret scan held back flagged files and synced the rest | `status=held held=<N>. The secret scan is holding back <N> file(s); everything else still syncs. See which files and how to fix them: <bin> --status` | Edit the file so the scan no longer matches, or `<bin> --skip-file <path>` (permanent; undo with `--unskip-file <path>`) |
-| `blocked` | A re-scan still flagged after the hold, so nothing was committed | `status=blocked. The secret scan flagged a file it could not hold back on its own, so nothing is syncing. See the fix: <bin> --status` | Edit or skip the files `--status` names, or clear the batch with `<bin> --drop-queue --yes` |
+| `held` | The secret scan or the JSON check held back flagged files and synced the rest | `status=held held=<N>. Sync is holding back <N> file(s) that the secret scan flagged or that are not valid JSON; everything else still syncs. See which files and how to fix them: <bin> --status` | Edit the file so the scan no longer matches, or `<bin> --skip-file <path>` (permanent; undo with `--unskip-file <path>`), or repair a file that is not valid JSON |
+| `blocked` | A re-scan still flagged after the hold, or a file would be held during an unfinished git merge, so nothing was committed | `status=blocked. Sync committed nothing: a flagged file could not be held back on its own, or held files are part of an unfinished git merge. See the fix: <bin> --status` | Edit or skip the files `--status` names, or clear the batch with `<bin> --drop-queue --yes`. For an unfinished merge, repair the held files or finish the merge; skipping files or dropping the queue does not clear it |
 | `push_failed` | A commit is saved locally but the push failed | `status=push_failed. Synced files are committed locally but the push failed; it retries at skill start. See the cause: <bin> --status` | The fix `--status` names (usually `gh auth status`) |
 | `error` | The drain stopped before committing and kept the queue | `status=error. The last sync stopped before committing; the queue is kept and retried. See the cause: <bin> --status` | The cause `--status` names: a git index lock, a commit hook, a `git add` failure |
 | `unknown` | The status file holds a status code outside this table | `status=unknown. The sync status file is unreadable. See it: <bin> --status` | Run `<bin> --once` to rewrite it |
 | stale-push | No push for 24 hours while the drain's `drainable` count is above zero | `stale-push. Files are ready to sync but nothing has been pushed for over 24 hours. See why: <bin> --status` | The waiting reason `--status` names (a coupled group waiting for a consistent generation, a `git add` failure) |
 | case-collision | `case_names` is set: artifact paths differ only by letter case, so the drain holds queued files under them | `case-collision held=<N> names=<names>. Artifact paths differ only by letter case, which a Mac or Windows disk stores as one file; sync holds <N> queued file(s) under them and syncs everything else. Repair: https://github.com/garrytan/gstack/blob/main/docs/troubleshooting.md#artifact-case-collision. See the paths: <bin> --status` | Keep one spelling: the manual repair in [troubleshooting](troubleshooting.md#artifact-case-collision) |
 | stale-drain | `last_drain_at` older than 24 hours while the queue holds records | `stale-drain. The sync has not run for over 24 hours while files wait in the queue. See why: <bin> --status` | If no gstack process is running, remove `~/.gstack/.brain-sync.lock.d`, then run `<bin> --once` |
+| `pull_failed` | The daily artifacts pull could not complete its fetch or fast-forward merge | `pull_failed. The daily artifacts pull could not complete; it retries at skill start. See the cause: <bin> --status (retry: <bin> --pull)` | Run `<bin> --status` for the cause, fix remote access or branch divergence, then retry with `<bin> --pull` |
 
 `<bin>` is the absolute path, for example
 `~/.claude/skills/gstack/bin/gstack-brain-sync`. The source of truth is the
@@ -55,13 +56,17 @@ from it.
 **Held files.** When the secret scan flags a file, only that file is held
 back (with any file coupled to it, such as a decision log and its active
 snapshot); everything else syncs. The held file stays queued and is
-re-scanned on every sync, so editing it clears the hold automatically.
+re-scanned on every sync, so removing a secret that was never synced clears
+the hold automatically. A secret already committed in `~/.gstack` stays on a
+removed line of the next diff, so that file stays held until you skip it.
 `--status` lists each held file under `held`, with the scanner rule that
 matched (never the matched text), the files held with it (`dependents`) and
 both fixes:
 
-1. **If it's a real secret**: edit the file to remove it. The next skill run
-   re-scans and syncs it.
+1. **If it's a real secret**: edit the file to remove it. If that line was
+   never synced, the next skill run re-scans and syncs it. If it is already
+   committed in `~/.gstack`, skip the file (fix 2) and, if it was pushed,
+   treat the secret as exposed.
 2. **If the match is a false positive** you never want synced:
    ```bash
    ~/.claude/skills/gstack/bin/gstack-brain-sync --skip-file <path>
@@ -75,6 +80,11 @@ both fixes:
    ```bash
    ~/.claude/skills/gstack/bin/gstack-brain-sync --drop-queue --yes
    ```
+
+A synced `.json` file that does not parse (often git conflict markers from a
+merge) is held the same way under rule `invalid-json`. Its only fix is to
+repair the file; `--skip-file` is not offered, because it would stop that
+file syncing for good. The next sync re-checks it.
 
 **Git index lock.** A git process killed mid-write leaves
 `~/.gstack/.git/index.lock`. The sync removes it once it is older than 10
@@ -107,7 +117,11 @@ After fixing auth, run any skill to retry sync automatically.
 git's error appears after the colon.
 
 **Cause.** Could be network issue, rejected push (remote ahead), server 500,
-or repo access revoked.
+or repo access revoked. The line is git's own error, not its `To <remote>`
+banner or `hint:` lines. After a rejected push, brain-sync fetches and merges
+the other machine's commits; when that merge fails, the status adds
+`; merging origin failed: <reason>` (for example `CONFLICT (content): Merge
+conflict in developer-profile.json`).
 
 **Fix.** Look at `~/.gstack/.brain-sync-status.json` for more detail, or run:
 ```bash
@@ -449,6 +463,39 @@ gbrain sync --source <id>
 /sync-gbrain
 ```
 If it stays at zero, re-register the source with `gstack-gbrain-source-wireup`.
+
+---
+
+## `artifacts not pushed (push_failed: ...; details: gstack-brain-sync --status)`
+
+**Problem.** `/sync-gbrain`'s brain-sync stage is `ERR`.
+
+**Cause.** The artifacts push failed, was blocked, or stopped before
+committing (`push_failed`, `blocked` or `error`). The commits and queue are
+kept and retried. A failed push stays `push_failed` until a push succeeds,
+even when later runs have nothing new to commit. Before this release the
+stage read only the exit code and said "curated artifacts pushed".
+
+**Fix.** Run `gstack-brain-sync --status` and follow the fix its message
+names (usually `gh auth status`, or a merge conflict to resolve in
+`~/.gstack`).
+
+---
+
+## `BRAIN_SYNC: dropped <N> queued record(s) with a malformed path`
+
+**Problem.** A queued sync record named an absolute path, or a path with an
+empty, `.` or `..` component, such as `projects//timeline.jsonl` from a
+skill started where the project slug was empty (the working directory `/`).
+
+**Cause.** Git stages such a path under another spelling, so the drain used
+to refuse the whole batch and every later record waited behind it. The drain
+now drops the record, syncs the rest, and lists the dropped paths in
+`~/.gstack/.brain-sync-drops.json`. `gstack-brain-enqueue` refuses these
+paths, so new ones are not queued.
+
+**Fix.** Nothing to do. A stray `~/.gstack/projects/timeline.jsonl` left by
+such a run is local only and can be deleted.
 
 ---
 

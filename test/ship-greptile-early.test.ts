@@ -20,7 +20,7 @@ describe("/ship Step 6.5 early Greptile PR", () => {
     const at = (m: string) => skeleton.indexOf(m);
     expect(at("{{SECTION:tests}}")).toBeLessThan(at("{{SECTION:greptile-early}}"));
     expect(at("{{SECTION:greptile-early}}")).toBeLessThan(at("{{SECTION:test-coverage}}"));
-    expect(skeleton).toContain("including 6.5, 11.5 and 14.5");
+    expect(read("ship/sections/preflight.md.tmpl")).toContain("including 6.5, 11.5 and 14.5");
     expect(read("ship/SKILL.md")).toContain("| opening the PR early for a parallel Greptile review after the free tests pass (Step 6.5) | `sections/greptile-early.md` |");
   });
 
@@ -43,7 +43,7 @@ describe("/ship Step 6.5 early Greptile PR", () => {
 
   test("a stopped /ship leaves the draft open with one comment through gstack-post (ENG-20)", () => {
     const s = flat(early);
-    expect(s).toContain("leave the draft open (never close or force-push it) and post one comment saying /ship stopped and why");
+    expect(s).toContain("leave the draft open (never close or force-push it) and post one comment saying /gstack-ship stopped and why");
     expect(early).toContain("gstack-post pr-comment <pr-number> --body-file <that file>");
     expect(flat(skeleton)).toContain("**An early Greptile PR stays up.** A stop after Step 6.5 opened it leaves the draft open with one comment saying why");
   });
@@ -61,6 +61,20 @@ describe("/ship Step 10 waits for the early review", () => {
     expect(s).toContain("Rerun on `GREPTILE_REVIEW: pending`");
     expect(s).toContain("`timeout` or `unavailable` takes the Unavailable triage route with that line as the reason, never a claim of zero comments");
     expect(s).toContain("triaged against the current diff");
+  });
+});
+
+describe("/ship Step 10 triages every configured review bot (#3122)", () => {
+  test("Step 10 runs the bot-agnostic fetch with a bot on every record; only Step 6.5 waits on Greptile detection", () => {
+    const s = flat(step10);
+    expect(s).toContain("`REVIEW_BOTS: skip` is `no_pr`; `REVIEW_BOTS: error` is `unavailable`");
+    expect(s).toContain("a `bot` and integer `id` on every comment");
+    expect(flat(read("review/greptile-triage.md"))).toContain("~/.claude/skills/gstack/bin/gstack-review-bots fetch");
+    const driver = flat(read("ship/DRIVER.md.tmpl"));
+    expect(driver).toContain("Step 6.5 runs only if `gstack-greptile-early detect` finds Greptile.");
+    expect(driver).not.toMatch(/Steps 6\.5 and 10 run only if/);
+    expect(prBody).toContain("## Review bot comments");
+    expect(prBody).not.toContain("## Greptile Review");
   });
 });
 

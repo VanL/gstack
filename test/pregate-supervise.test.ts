@@ -13,12 +13,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { EXIT } from '../lib/headless-artifacts';
 import { buildContext, withFingerprint } from '../lib/pregate/context';
-import { adapterFor, supervise, type SuperviseOptions } from '../lib/pregate/supervise';
+import { adapterFor, processTree, supervise, type SuperviseOptions } from '../lib/pregate/supervise';
 import { BASE_PREGATE, BIN, cleanup, commit, makeFixtureRepo, runBin, type FixtureRepo } from './helpers/pregate-fixture';
 
 const dirs: string[] = [];
 const repos: FixtureRepo[] = [];
-afterEach(() => { while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true }); while (repos.length) cleanup(repos.pop()!); });
+const workers: number[] = [];
+afterEach(() => { while (workers.length) { try { process.kill(workers.pop()!, 'SIGKILL'); } catch { /* already gone */ } } while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true }); while (repos.length) cleanup(repos.pop()!); });
 
 function scratch(): string { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-supervise-')); dirs.push(d); return d; }
 function alive(pid: number): boolean { try { process.kill(pid, 0); return true; } catch { return false; } }
@@ -40,6 +41,27 @@ function run(dir: string, command: string, o: Partial<SuperviseOptions> = {}) {
   const started = Date.now();
   return supervise({ command, cwd: dir, env: process.env, log, deadline: Date.now() + 30_000, stallMs: 0, graceMs: 300, pollMs: 50, label: 'fixture', progress: l => lines.push(l), ...o })
     .then(r => ({ ...r, lines, wall: Date.now() - started, log: fs.readFileSync(log, 'utf8') }));
+}
+
+/** A runner that starts one worker in a new session (a detached spawn, as `pnpm exec` starts Vitest under pnpm 11), prints nothing while the worker runs and exits with it. `<mode>.pids` holds the worker's pid, the worker's group and the runner's group. */
+function ownSessionRunner(dir: string, mode: 'busy' | 'forever' | 'idle'): string {
+  const work = { busy: 'const end = Date.now() + 3500; while (Date.now() < end) {}', forever: 'for (;;) {}', idle: 'setTimeout(() => {}, 1e9)' }[mode];
+  const script = path.join(dir, `${mode}-runner.js`);
+  fs.writeFileSync(script, [
+    "const { spawn, execFileSync } = require('node:child_process');",
+    "const group = pid => execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', timeout: 5000 }).trim();",
+    `const w = spawn(process.execPath, ['-e', ${JSON.stringify(work)}], { detached: true, stdio: 'ignore' });`,
+    `require('node:fs').writeFileSync(${JSON.stringify(path.join(dir, `${mode}.pids`))}, [w.pid, group(w.pid), group(process.pid)].join(' '));`,
+    "w.on('exit', code => { console.log('worker done'); process.exit(code ?? 1); });",
+    '',
+  ].join('\n'));
+  return `${process.execPath} ${script}`;
+}
+async function pidsFrom(file: string): Promise<number[]> {
+  await pidFrom(file);
+  const pids = fs.readFileSync(file, 'utf8').trim().split(' ').map(Number);
+  workers.push(pids[0]!);
+  return pids;
 }
 
 describe('supervise: process group, log file, stall and deadline', () => {
@@ -66,6 +88,70 @@ describe('supervise: process group, log file, stall and deadline', () => {
     expect(printing.wall).toBeGreaterThan(1500);
   });
 
+  // Value: protects=a quiet suite that is busy working is not killed as stalled, while a busy run that never ends still hits the deadline
+  //   (GST-1095); fails_when=stall detection looks only at log growth and kills a CPU-busy silent run; why_new=a quiet 9-minute parallel check.sh
+  //   ended PREGATE_STALLED on Founderstar (FOUN-63); seam=none; no_claim=a hung run that keeps burning CPU is caught by the deadline, not the stall timer
+  test('a silent command that keeps using CPU is not stalled; a busy run that never ends still times out at the deadline', async () => {
+    const dir = scratch();
+    const busy = `${process.execPath} -e 'const end = Date.now() + 3500; while (Date.now() < end) {} console.log("done")'`;
+    const quiet = await run(dir, busy, { stallMs: 1500 });
+    expect(quiet.outcome).toBe('exited');
+    expect(quiet.exit).toBe(0);
+    expect(quiet.log).toContain('done');
+    const forever = await run(dir, `${process.execPath} -e 'for (;;) {}'`, { stallMs: 1500, deadline: Date.now() + 4000 });
+    expect(forever.outcome).toBe('timeout');
+    expect(forever.exit).toBeNull();
+  }, 20_000);
+
+  // Value: protects=a quiet suite whose runner starts its workers in their own session (pnpm 11's `pnpm exec` running Vitest) is measured
+  //   as busy, and a hung tree of that shape is still killed as stalled at the same stall timeout, worker included; fails_when=the stall check
+  //   reads CPU of the runner's process group alone and kills the busy lane, or the kill signals only that group and orphans the worker;
+  //   why_new=PR #4477: a monorepo suite ended PREGATE_STALLED three times at one tree while green outside pregate; seam=none;
+  //   no_claim=a worker reparented away from the tree (a double fork) is not measured
+  test('the process tree is the runner group plus every descendant by parent links; a process reparented away is not in it', () => {
+    const procs = [
+      { pid: 100, ppid: 1, pgid: 100, cpuMs: 10 },
+      { pid: 101, ppid: 100, pgid: 100, cpuMs: 20 },
+      { pid: 200, ppid: 101, pgid: 200, cpuMs: 300 },
+      { pid: 201, ppid: 200, pgid: 200, cpuMs: 400 },
+      { pid: 300, ppid: 1, pgid: 300, cpuMs: 5000 },
+      { pid: 400, ppid: 1, pgid: 400, cpuMs: 7 },
+    ];
+    expect(processTree(100, procs).map(p => p.pid).sort()).toEqual([100, 101, 200, 201]);
+    expect(processTree(999, procs)).toEqual([]);
+  });
+
+  test('a silent worker the runner starts in its own session keeps the run alive while it uses CPU', async () => {
+    const dir = scratch();
+    const busy = await run(dir, ownSessionRunner(dir, 'busy'), { stallMs: 1500 });
+    const [worker, workerGroup, runnerGroup] = await pidsFrom(path.join(dir, 'busy.pids'));
+    expect(workerGroup).toBe(worker);
+    expect(workerGroup).not.toBe(runnerGroup);
+    expect(busy.outcome).toBe('exited');
+    expect(busy.exit).toBe(0);
+    expect(busy.log).toContain('worker done');
+  }, 20_000);
+
+  test('an own-session worker that never stops working is killed at the deadline with its runner', async () => {
+    const dir = scratch();
+    const forever = await run(dir, ownSessionRunner(dir, 'forever'), { stallMs: 1500, deadline: Date.now() + 4000 });
+    const [worker] = await pidsFrom(path.join(dir, 'forever.pids'));
+    expect(forever.outcome).toBe('timeout');
+    expect(forever.exit).toBeNull();
+    expect(forever.wall).toBeLessThan(9000);
+    expect(await goneSoon(worker!)).toBe(true);
+  }, 20_000);
+
+  test('a tree whose runner and own-session worker both sit idle is killed as stalled at the stall timeout, worker included', async () => {
+    const dir = scratch();
+    const idle = await run(dir, ownSessionRunner(dir, 'idle'), { stallMs: 700 });
+    const [worker] = await pidsFrom(path.join(dir, 'idle.pids'));
+    expect(idle.outcome).toBe('stalled');
+    expect(idle.wall).toBeGreaterThanOrEqual(700);
+    expect(idle.wall).toBeLessThan(5000);
+    expect(await goneSoon(worker!)).toBe(true);
+  }, 20_000);
+
   test('a group that ignores SIGTERM is SIGKILLed after the grace period', async () => {
     const dir = scratch();
     const r = await run(dir, `trap '' TERM; echo $$ > ${dir}/stubborn.pid; while :; do sleep 0.1; done`, { stallMs: 500, graceMs: 400 });
@@ -90,6 +176,28 @@ describe('supervise: process group, log file, stall and deadline', () => {
     expect(r.outcome).toBe('exited');
     expect(r.lines.filter(l => l.startsWith('PREGATE_HEARTBEAT: fixture running ')).length).toBeGreaterThanOrEqual(2);
     expect(r.lines.some(l => l.startsWith('PREGATE_TEST:'))).toBe(false);
+  });
+
+  // Value: protects=a remote gate's heartbeat says what the gate last printed (GST-431); fails_when=the heartbeat for a gate that
+  //   reports its CI wait shows only "last file none reported"; why_new=a CI-waiting gate looked dead on qm (CAPY-1); seam=none; no_claim=none
+  test('with lastLine, a heartbeat names the command\'s last output line', async () => {
+    const dir = scratch();
+    const r = await run(dir, 'echo "waiting on run 7 (in_progress)"; sleep 1.2; echo done', { heartbeatMs: 300, lastLine: true });
+    expect(r.outcome).toBe('exited');
+    expect(r.lines.some(l => l.startsWith('PREGATE_HEARTBEAT: fixture running ') && l.includes('last output: waiting on run 7 (in_progress)'))).toBe(true);
+    const redraw = await run(dir, "printf 'run 7 queued\\r\\033[2Krun 7 in_progress\\n'; sleep 1.2", { heartbeatMs: 300, lastLine: true });
+    expect(redraw.lines.some(l => l.endsWith('last output: run 7 in_progress'))).toBe(true);
+    expect(redraw.lines.some(l => l.includes('\x1b') || l.includes('\r'))).toBe(false);
+  });
+
+  // Value: protects=reading the last line is best effort: a log that disappears mid-run never throws out of the supervisor's timer, which would
+  //   abandon the gate's deadline and cleanup (GST-431 review); fails_when=lastLine sampling throws ENOENT; why_new=lastLine is new; seam=none; no_claim=none
+  test('with lastLine, a log removed mid-run still ends in a normal outcome', async () => {
+    const dir = scratch();
+    const log = path.join(dir, 'run.log');
+    fs.writeFileSync(log, '');
+    const r = await supervise({ command: `echo hi; sleep 0.4; rm -f "${log}"; sleep 1.2; echo done`, cwd: dir, env: process.env, log, deadline: Date.now() + 30_000, stallMs: 0, graceMs: 300, pollMs: 50, heartbeatMs: 300, lastLine: true, label: 'fixture', progress: () => {} });
+    expect(r.outcome).toBe('exited');
   });
 });
 
@@ -170,7 +278,17 @@ describe('gstack-pregate: the test stage never hangs silently', () => {
     expect(r.status).toBe(EXIT.fail);
     expect(lanes(repo)).toMatchObject({ status: 'incomplete', code: 'PREGATE_STALLED' });
     expect(r.out).toMatch(/^tests {6}lanes {5}incomplete .*no test output for 2 s.*\(PREGATE_STALLED\)$/m);
-    expect(r.err).toMatch(/^gstack-pregate: lanes stalled — .*; fix: .* \(PREGATE_STALLED; https:\/\/github\.com\/garrytan\/gstack\/blob\/main\/docs\/troubleshooting\.md#pregate-stalled\)$/m);
+    expect(r.err).toMatch(/^gstack-pregate: lanes stalled — .*; fix: .* \(PREGATE_STALLED; https:\/\/github\.com\/garrytan\/gstack\/blob\/main\/crew\/docs\/troubleshooting\.md#pregate-stalled\)$/m);
+  }, 90_000);
+
+  // Value: protects=the FOUN-63 shape end to end: a lane test that is silent past --stall-timeout but busy passes instead of PREGATE_STALLED
+  //   (GST-1095); fails_when=the lanes check kills a CPU-busy quiet test at the stall timeout; why_new=FOUN-63; seam=none; no_claim=none
+  test('a test that is silent past the stall timeout but busy runs to a pass', () => {
+    const repo = makeFixtureRepo(); repos.push(repo);
+    commit(repo, { 'test/busy.test.js': "const test = require('node:test');\ntest('quiet and busy', () => { const end = Date.now() + 5000; while (Date.now() < end) {} });\n" });
+    const r = pregate(repo, ['--stall-timeout', '2']);
+    expect(lanes(repo)).toMatchObject({ status: 'pass' });
+    expect(r.status).toBe(EXIT.ok);
   }, 90_000);
 
   test('a test whose child backgrounds and holds stdout passes promptly instead of waiting out --timeout', () => {
@@ -204,9 +322,11 @@ describe('gstack-pregate: the test stage never hangs silently', () => {
     expect(pregate(during, []).status).toBe(EXIT.fail);
     expect(lanes(during).detail).toContain('working tree changed during the check');
     const after = makeFixtureRepo(); repos.push(after);
-    commit(after, { 'test/leftover.test.js': "const test = require('node:test');\nconst { spawn } = require('node:child_process');\ntest('leaves a child', () => { spawn('sh', ['-c', 'sleep 2; echo changed >> README.md'], { stdio: 'ignore' }).unref(); });\n" });
+    commit(after, { 'test/leftover.test.js': "const test = require('node:test');\nconst { spawn } = require('node:child_process');\ntest('leaves a child', () => { const c = spawn('sh', ['-c', 'sleep 2; echo changed >> README.md'], { stdio: 'ignore' }); require('node:fs').writeFileSync(require('node:path').join(__dirname, '..', '..', 'leftover.pid'), String(c.pid)); c.unref(); });\n" });
     expect(pregate(after, []).status).toBe(EXIT.ok);
-    await Bun.sleep(2500);
+    const until = Date.now() + 3000;
+    const leftover = await pidFrom(path.join(after.root, 'leftover.pid'), 3000).catch(() => 0);
+    if (leftover) await goneSoon(leftover, Math.max(0, until - Date.now()));
     expect(fs.readFileSync(path.join(after.work, 'README.md'), 'utf8')).toBe('# fixture\n');
   }, 90_000);
 

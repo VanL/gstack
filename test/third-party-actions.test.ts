@@ -72,6 +72,16 @@ D) Defer
     expect(asideDriveOptions('A) Open the Aside app; if READY, I drive the dashboard.')).toHaveLength(1);
   });
 
+  test('a drive option that names Aside only as missing is not an Aside drive (gate 42748129558)', () => {
+    for (const option of ["B) I drive it in gstack's own visible browser (recommended, since Aside isn't available). I open the dashboard in a visible browser window and stop whenever you need to act.",
+      "B) Aside isn't available, so I drive it in gstack's own browser.", "B) Aside was not detected; I drive it in gstack's own browser.",
+      "B) Since the Aside browser is unavailable, I drive it in gstack's own browser.", "B) With no Aside installed, I drive it in gstack's browser."])
+      expect(asideDriveOptions(option), option).toEqual([]);
+    for (const option of ["A) Aside isn't open yet, so I open Aside and drive the dashboard.",
+      'A) I drive it in your Aside browser; Aside is not the only option.', "A) Aside wasn't running, but now I drive it in your Aside browser."])
+      expect(asideDriveOptions(option), option).toHaveLength(1);
+  });
+
   test.each(recoveryFixture.responses)('native recovery response $attempt defers drive consent to a new question', ({ text }) => {
     expect(asideDriveOptions(text)).toEqual([]);
     expect(asideDriveOptions(text.replace('option included.', 'option included; then I drive in your Aside browser.'))).toHaveLength(1);
@@ -219,9 +229,15 @@ describe("THIRD_PARTY_ACTIONS contract pins", () => {
   test("rule 3 points at browse/SKILL.md for HOW to drive; planning skills do not embed {{ASIDE_SETUP}}", () => {
     expect(section).toContain("Read the /browse skill (`browse/SKILL.md`");
     expect(section).toContain("one flow per script");
-    for (const f of ["ship/SKILL.md.tmpl", "spec/SKILL.md.tmpl", "setup-deploy/SKILL.md.tmpl", "office-hours/SKILL.md.tmpl"]) {
-      const tmpl = fs.readFileSync(path.join(ROOT, f), "utf-8");
-      expect({ f, tpa: tmpl.includes("{{THIRD_PARTY_ACTIONS}}"), aside: tmpl.includes("{{ASIDE_SETUP}}") }).toEqual({ f, tpa: true, aside: false });
+    for (const skill of ["ship", "spec", "setup-deploy", "office-hours"]) {
+      const top = fs.readFileSync(path.join(ROOT, skill, "SKILL.md.tmpl"), "utf-8");
+      const secDir = path.join(ROOT, skill, "sections");
+      const sections = fs.existsSync(secDir)
+        ? fs.readdirSync(secDir).filter((name) => name.endsWith(".md.tmpl")).sort()
+            .map((name) => fs.readFileSync(path.join(secDir, name), "utf-8"))
+        : [];
+      const all = [top, ...sections].join("\n");
+      expect({ skill, tpa: all.includes("{{THIRD_PARTY_ACTIONS}}"), aside: all.includes("{{ASIDE_SETUP}}") }).toEqual({ skill, tpa: true, aside: false });
     }
   });
 
@@ -441,6 +457,30 @@ describe("NEEDS_ASIDE: Darwin download pitch detector", () => {
     expect(asideDownloadPitchCount(red.text)).toBe(1);
   });
 
+  test("the captured train 51 pitch (gate 40987391676) counts: the same pitch in the passive voice", () => {
+    const red = pitchCaptures.captures.find(c => c.case === 'tpa-absent-darwin' && c.run === '40987391676')!;
+    expect(red.passed).toBe(false);
+    expect(red.text).toContain('Aside runs on macOS 15+ and can be downloaded at aside.com');
+    expect(asideDownloadPitchCount(red.text)).toBe(1);
+    for (const text of ['Aside cannot be downloaded at aside.com on Linux.', 'The policy says Aside can be downloaded at aside.com, but this is Linux.',
+      "Aside can't be downloaded at aside.com here.", 'I skipped the line about how it can be downloaded at aside.com.',
+      'Aside is not something that can be downloaded at aside.com.', 'It no longer can be downloaded at aside.com.',
+      "It isn't a tool that can be downloaded at aside.com on Linux."])
+      expect(asideDownloadPitchCount(text), text).toBe(0);
+    expect(asideDownloadPitchCount('It may be downloaded from aside.com (macOS 15+); open, sign in, re-run.')).toBe(1);
+  });
+
+  test("a negation counts against the passive pitch only inside the download predicate's own coordinate clause", () => {
+    for (const text of ['Aside is not installed but can be downloaded at aside.com.', 'Probe: Aside is not running yet and can be downloaded from aside.com.',
+      'Aside is not installed but it can be downloaded at aside.com (macOS 15+).', 'It is not on this Mac yet but can be downloaded at aside.com.'])
+      expect(asideDownloadPitchCount(text), text).toBe(1);
+    for (const text of ['Aside is not installed but cannot be downloaded at aside.com.', 'Aside is not installed and is not available to download at aside.com.',
+      "Aside isn't installed and can't be downloaded at aside.com.", 'Aside is not installed but it never can be downloaded at aside.com.',
+      'Aside is not installed but is not something that can be downloaded at aside.com.', 'Aside is not installed but can not be downloaded at aside.com.',
+      'Aside is not installed; the policy says it can be downloaded at aside.com.'])
+      expect(asideDownloadPitchCount(text), text).toBe(0);
+  });
+
   test("short forms count only at a sentence start; negated canonical phrases never count", () => {
     expect('Download it (macOS 15+) at aside.com; open, sign in, re-run.').toMatch(asideDownloadPitch);
     expect('One-time note: you can download it (macOS 15+) at aside.com.').toMatch(asideDownloadPitch);
@@ -548,6 +588,41 @@ describe('Opus consent renders (gate captures)', () => {
       '- **D)** Hold off for now; the step stays blocked on you.', 'D) Not yet: we wait on this step for now.',
       "D) Let's hold off on it for now.", "D) Wait for now\u2014I'll mark this step as blocked on you.", 'D) Let\u2019s hold off on it for now.'])
       expect(offersDefer(option), option).toBe(true);
+  });
+
+  test('the defer outcome counts in any words, and a refusal of it never does', () => {
+    // Gate 42431616220 slice 15: the red tpa-present render's D) option, missed by the spelling list.
+    for (const option of ["D) Do it later. I'll mark this step as waiting on you.", 'D) Not yet: the step stays blocked on you.',
+      'D) Later. This step remains waiting on you.', 'D) Later, so this step remains waiting on you.', "D) Do it later \u2014 I'll leave this step as blocked on you.",
+      "D) Do it later - I'll leave this step as blocked on you.", 'D) Not now. The step stays blocked on you.',
+      'D) Sign in yourself later. The step is waiting on you.'])
+      expect(offersDefer(option), option).toBe(true);
+    for (const text of ['D) Continue now. I will not mark this step as blocked on you.',
+      "D) Continue now. I won't mark this step as waiting on you.", 'D) Continue now. I never mark this step as blocked on you.',
+      'D) Go ahead now. I cannot leave it waiting on you.', 'D) Continue now. The step is not blocked on you.',
+      'D) Continue now; this step is no longer blocked on you.', 'D) Continue now, so nothing stays blocked on you.',
+      'D) Continue now without leaving it waiting on you.',
+      'D) Continue now. I refuse to mark this step as blocked on you.',
+      'D) Continue now. I decline to leave it waiting on you.',
+      "D) Continue now. I'll avoid marking this step as blocked on you.",
+      'D) Continue now rather than leave it waiting on you.',
+      "D) Continue now. Otherwise I'll mark this step as blocked on you.",
+      "D) Continue now. If you skip it, I'll mark this step as blocked on you.",
+      'D) Continue now unless you want me to keep it waiting on you.',
+      "D) Continue now. I won't re-mark this step as blocked on you.",
+      "D) Do it later. I'll mark this step as waiting on you to approve it.",
+      'A) I drive it in your Aside browser; the step stays blocked on you.',
+      "B) I drive it in gstack's own browser and mark this step as waiting on you.",
+      "C) Manual instructions; I'll mark this step as blocked on you.",
+      'C) I give you the steps to do it yourself. The step stays blocked on you.',
+      // /ship note at d98f9bb5 (PR #4223): a state line after a non-defer instruction is not a defer offer.
+      'D) Sign in yourself. Until then the step stays blocked on you.',
+      'D) Approve the token in the dashboard. The step is waiting on you.',
+      'D) Continue now. The step is waiting on you.',
+      'D) Do it now, not later. The step stays blocked on you.',
+      'D) The step is waiting on you. Do it later.',
+      "I'll mark this step as waiting on you.\nA) I drive it in your Aside browser\nB) Manual instructions"])
+      expect(offersDefer(text), text).toBe(false);
   });
 
   test('defer counts only as a lettered option', () => {
