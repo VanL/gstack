@@ -24,6 +24,7 @@
     "server": "bun run browse/src/server.ts",
     "test": "bun run scripts/test-free-shards.ts",
     "test:free": "bun run scripts/test-free-shards.ts",
+    "test:fork": "bun --no-env-file --config=/dev/null test ./test/gstack-grok.test.ts ./test/gstack-fork-upgrade.test.ts",
     "test:windows": "bun run scripts/test-free-shards.ts --windows-only",
     "test:ubicloud": "bash scripts/ubicloud/test-free.sh",
     "test:evals": "bun run scripts/retired-command.ts test:evals",
